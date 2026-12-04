@@ -79,6 +79,11 @@ function Find-Python {
         & $exe -c 'import sys; sys.exit(sys.version_info < (3,8))' 2>$null
         if ($LASTEXITCODE -eq 0) { return $exe }
     }
+    $py = Get-Command py.exe -ErrorAction SilentlyContinue
+    if ($py -and $py.Source -notlike '*\Microsoft\WindowsApps\*') {
+        $exe = & $py.Source -3 -c 'import sys; print(sys.executable) if sys.version_info >= (3,8) else sys.exit(1)' 2>$null
+        if ($LASTEXITCODE -eq 0 -and $exe -and (Test-Path -LiteralPath $exe -PathType Leaf)) { return $exe }
+    }
 }
 
 function Get-GitBash {
@@ -191,13 +196,17 @@ try {
         Set-AtomicText (Join-Path $InstallDir $file) ([IO.File]::ReadAllText((Join-Path $folder $file)))
     }
     foreach ($cmd in $commands.Keys) {
-        $launcher = "@echo off`r`nsetlocal DisableDelayedExpansion`r`n" +
-                    """%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"" -NoLogo -NoProfile -ExecutionPolicy Bypass -File ""%~dp0$($commands[$cmd])"" %*`r`nexit /b %errorlevel%`r`n"
-        Set-AtomicText (Join-Path $InstallDir $cmd) $launcher
+        $call = """%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"" -NoLogo -NoProfile -ExecutionPolicy Bypass -File ""%~dp0$($commands[$cmd])"" %*"
+        if ($cmd -eq 'lobster-uninstall.cmd') {
+            # Leave this batch context before the uninstaller deletes its wrapper.
+            $call = "(goto) 2>nul & $call"
+        } else { $call += "`r`nexit /b %errorlevel%" }
+        Set-AtomicText (Join-Path $InstallDir $cmd) "@echo off`r`nsetlocal DisableDelayedExpansion`r`n$call`r`n"
     }
     $userPath = [Environment]::GetEnvironmentVariable('Path','User')
     $entries = @($userPath -split ';' | Where-Object { $_ })
-    $addPath = !$NoPath -and !$record -and !($entries | Where-Object { $_.TrimEnd('\') -ieq $InstallDir })
+    $managePath = !$NoPath -and ($Action -eq 'Install' -or $record.pathAdded)
+    $addPath = $managePath -and !($entries | Where-Object { $_.TrimEnd('\') -ieq $InstallDir })
     $releases = @($(if ($record) { $record.releases }); $release) | Select-Object -Unique
     $state = [ordered]@{ product='saifandhappy/lobster'; release=$release; releases=@($releases)
         bash=$bash; python=$python; pathAdded=($addPath -or $record.pathAdded); skippedDependencies=[bool]$SkipDependencies }

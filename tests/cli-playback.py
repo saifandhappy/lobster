@@ -142,6 +142,11 @@ end
     lobster("--continue", TEST_SPEED="4")
     assert "--start=" + fields[1] in (tmp / "mpv-args").read_text().splitlines()
     assert not histfile.read_text().strip()
+    # Migrate a pre-5.0 history row through the selected catalog.
+    histfile.write_text("Test movie\t00:00:01\t12345\tmovie\t-\tmovie/watch-test-movie-12345\n")
+    lobster("--continue", TEST_QUIT_EARLY="1")
+    assert "--start=00:00:01" in (tmp / "mpv-args").read_text().splitlines()
+    assert [line.split("\t")[2] for line in histfile.read_text().splitlines()] == ["ia-movie"]
     # Finishing a series episode should populate the next episode in history.
     lobster("series", TEST_SPEED="4")
     assert "s1e2" in histfile.read_text().split("\t")

@@ -10,7 +10,7 @@ import tempfile
 import time
 
 
-def save_history(filename, media_id, media_type, fields):
+def save_history(filename, media_id, media_type, previous_id, fields):
     path = Path(filename)
     path.parent.mkdir(parents=True, exist_ok=True)
     # Lock a stable sibling. The history itself gets replaced atomically.
@@ -28,7 +28,10 @@ def save_history(filename, media_id, media_type, fields):
         if media_type == "all":
             path.unlink(missing_ok=True)
             return
-        lines = [line for line in lines if line.split("\t")[2:4] != [media_id, media_type]]
+        replace_keys = {(media_id, media_type)}
+        if previous_id:
+            replace_keys.add((previous_id, media_type))
+        lines = [line for line in lines if tuple(line.split("\t")[2:4]) not in replace_keys]
         if fields:
             lines.append("\t".join(value.replace("\t", " ").replace("\n", " ").replace("\r", " ") for value in fields))
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n",
@@ -77,7 +80,7 @@ def publish_presence(title, details, cover):
 if __name__ == "__main__":
     try:
         if sys.argv[1] == "history":
-            save_history(*sys.argv[2:5], sys.argv[5:])
+            save_history(*sys.argv[2:5], sys.argv[5] if len(sys.argv) > 5 else "", sys.argv[6:])
         elif sys.argv[1] == "presence":
             publish_presence(*sys.argv[2:5])
         else:

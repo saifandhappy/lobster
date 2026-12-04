@@ -63,7 +63,7 @@ Use the arrow keys and Enter to choose a title. Shift+Left goes back in the cata
 
 The default `auto` search combines Internet Archive films and classic TV with the Cinemeta movie and series catalog. For a Cinemeta title, Lobster checks Cineruv for a stream matching the film or episode and tests a media segment before passing it to your player. If native streaming is unavailable, Lobster can offer to open VidSrc in your browser.
 
-Choose `--provider archive` for direct media files, `--provider cineruv` for native HLS, or `--provider vidsrc` for the browser player. Direct sources support local players, FFmpeg downloads, quality selection, and subtitles when supplied by the provider. Browser entries expose an `embed_url` in JSON and use the browser player's controls. The legacy `Vidcloud` and `UpCloud` options support compatible FlixHQ hosts configured with `base`.
+Choose `--provider archive` for direct media files, `--provider cineruv` for native HLS, or `--provider vidsrc` for the browser player. Direct sources support local players, FFmpeg downloads, quality selection, and subtitles when supplied by the provider. When Cineruv supplies no captions, Lobster can look them up through the OpenSubtitles add-on. Browser entries expose a standalone `browser_url` and an iframe `embed_url` in JSON. The legacy `Vidcloud` and `UpCloud` options support compatible FlixHQ hosts configured with `base`.
 
 ### Configuration and history
 
@@ -76,6 +76,8 @@ subs_language=english
 ```
 
 With history enabled, quitting mpv partway through a video saves your place. Reaching the end or passing 90% completes a film or advances a series. Lobster reads existing tab-separated history under `~/.local/share/lobster/lobster_history.txt`, or the corresponding `XDG_DATA_HOME`. Use `lobster --continue` to pick up where you left off.
+
+For entries saved by older versions, the default catalog asks you to choose the matching title and episode on the new source. Playback starts at the saved time, and the next history update records the new source.
 
 ## Project
 

@@ -24,11 +24,24 @@ LANGUAGES = {
     "en": "english", "eng": "english", "es": "spanish", "spa": "spanish",
     "fr": "french", "fra": "french", "de": "german", "deu": "german",
     "it": "italian", "pt": "portuguese", "ja": "japanese", "ar": "arabic",
+    "fre": "french", "ger": "german", "ita": "italian", "por": "portuguese",
+    "pob": "brazilian portuguese", "jpn": "japanese", "ara": "arabic", "hin": "hindi",
+    "kor": "korean", "chi": "chinese", "zho": "chinese", "rus": "russian", "ukr": "ukrainian",
+    "pol": "polish", "dut": "dutch", "nld": "dutch", "tur": "turkish", "heb": "hebrew",
+    "swe": "swedish", "nor": "norwegian", "dan": "danish", "fin": "finnish", "ell": "greek",
+    "ind": "indonesian", "vie": "vietnamese", "tha": "thai", "tam": "tamil", "tel": "telugu",
+    "ben": "bengali", "rum": "romanian", "hun": "hungarian", "cze": "czech", "gre": "greek",
 }
 
 
 def clean(value):
     return " ".join(html.unescape(str(value or "")).split())
+
+
+def already_released(date):
+    value = str(date or "")[:10]
+    today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+    return not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value) or value <= today
 
 
 def web_url(value):
@@ -91,6 +104,9 @@ def cinemeta_search(mode, kind, query, label):
     catalog = "year" if mode in ("movie", "tv-show") else "top"
     suffix = "/search=" + quote(query, safe="") if query else ""
     metas = json.loads(fetch(f"{CINEMETA}/catalog/{kind}/{catalog}{suffix}.json"))["metas"]
+    metas = [m for m in metas if already_released(m.get("released"))]
+    if mode in ("movie", "tv-show"):
+        metas.sort(key=lambda m: str(m.get("released") or ""), reverse=True)
     kind = "tv" if kind == "series" else "movie"
     rows = []
     for meta in metas[:26]:
@@ -182,11 +198,9 @@ def available_episodes(media, cache):
         raise ValueError("Unknown series identifier")
     data = cached_json(f"{CINEMETA}/meta/series/{media}.json", cache)
     seasons = {}
-    today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
     for item in data["meta"].get("videos", []):
         season, episode = item.get("season"), item.get("episode", item.get("number"))
-        aired = str(item.get("released") or item.get("firstAired") or "")[:10]
-        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", aired) and aired > today:
+        if not already_released(item.get("released") or item.get("firstAired")):
             continue
         if isinstance(season, int) and isinstance(episode, int) and episode >= 0:
             seasons.setdefault(season, {})[str(episode)] = f"{episode}. {clean(item.get('name') or item.get('title') or 'Episode')}"
@@ -229,7 +243,9 @@ def archive_result(media, kind, episode, quality, cache):
         return f"{ARCHIVE}/download/{quote(identifier, safe='')}/{quote(name)}"
 
     files.sort(key=rank)
-    info = files[0]
+    info = next((f for f in files[:4] if video_probe(file_url(f["name"]))), None)
+    if info is None:
+        raise ValueError("Archive listed this title but its video files are currently unavailable")
     tracks = []
     for track in data.get("files", []):
         name = track.get("name", "")
@@ -261,7 +277,10 @@ def browser_result(media, kind, season, episode):
         raise ValueError("VidSrc has no browser player for this title")
     if kind == "tv" and (str(data.get("season")), str(data.get("episode"))) != (season, episode):
         raise ValueError("VidSrc returned a different episode")
-    return {"provider": "VidSrc", "sources": [], "tracks": [], "embed_url": f"{VIDSRC}/embed/{route}"}
+    # The actual embed is intended for an iframe and clears a top-level tab.
+    # VidSrc's standalone wrapper embeds that same title in a normal browser tab.
+    return {"provider": "VidSrc", "sources": [], "tracks": [], "embed_url": f"{VIDSRC}/embed/{route}",
+            "browser_url": f"https://vidsrc.to/embed/{route}"}
 
 
 def playlist_variants(url, lines):
@@ -286,8 +305,9 @@ def video_probe(url, encrypted=False):
             process.kill()
     if len(head) < 16 or head.lstrip().startswith((b"<", b"{")):
         return False
-    return (encrypted or head[:1] == b"G" or head[4:8] in (b"ftyp", b"moof", b"styp", b"sidx")
-            or head.startswith((b"ID3", b"\x1aE\xdf\xa3")))
+    return (encrypted or head[:1] == b"G" or head[4:8] in (b"ftyp", b"moof", b"styp", b"sidx", b"mdat", b"moov")
+            or head.startswith((b"ID3", b"\x1aE\xdf\xa3", b"RIFF", b"OggS", b"\0\0\1\xba", b"\0\0\1\xb3"))
+            or (len(head) >= 198 and head[4] == head[196] == 0x47))  # Blu-ray M2TS
 
 
 def verified_hls(url, target):
@@ -353,6 +373,27 @@ def cineruv_result(media, kind, season, episode, quality, cache):
     raise ValueError("Cineruv has no playable stream for this selection" + (f" ({failures[-1]})" if failures else ""))
 
 
+def add_subtitles(result, media, kind, season, episode):
+    video_id = media if kind == "movie" else f"{media}:{season}:{episode}"
+    media_type = "movie" if kind == "movie" else "series"
+    url = f"https://opensubtitles-v3.strem.io/subtitles/{media_type}/{video_id}.json"
+    # Subtitle outages should not interrupt playback. Prefer captions from the
+    # same provider, then keep the first matching release for each extra language.
+    try:
+        alternatives = json.loads(fetch(url, ("--max-time", "5"))).get("subtitles", [])
+    except (ValueError, OSError):
+        return
+    existing = {t["label"].casefold() for t in result["tracks"]}
+    for sub in alternatives:
+        code = clean(sub.get("lang")).lower()
+        label = LANGUAGES.get(code, code)
+        link = web_url(sub.get("url"))
+        if label and link and label not in existing:
+            result["tracks"].append({"file": link, "label": label, "language": code, "kind": "captions",
+                                     "release": clean(sub.get("movieReleaseName"))})
+            existing.add(label)
+
+
 def main(args):
     command, cache, *args = args
     if command == "catalog":
@@ -368,7 +409,7 @@ def main(args):
         else:
             rows = [(title, episode) for episode, title in seasons.get(int(season), {}).items()]
     elif command == "resolve":
-        media, kind, season, episode, quality, provider, native_only = args
+        media, kind, season, episode, quality, provider, native_only, no_subs = args
         if quality and not quality.isdecimal():
             raise ValueError("Quality must be a height in pixels (for example 720)")
         if media.startswith("ia-"):
@@ -385,6 +426,8 @@ def main(args):
                     raise ValueError(str(exc)) from exc
                 print(f"Lobster: {exc}. Checking the VidSrc browser player.", file=sys.stderr)
                 result = browser_result(media, kind, season, episode)
+            if result["sources"] and no_subs != "true":
+                add_subtitles(result, media, kind, season, episode)
         print(json.dumps(result, ensure_ascii=False))
         return
     elif command == "playback":
@@ -395,7 +438,7 @@ def main(args):
             sources = [sources]
         links = [web_url(s.get("file")) for s in sources if isinstance(s, dict)]
         direct = next(filter(None, links), "")
-        embed = web_url(data.get("embed_url"))
+        embed = web_url(data.get("browser_url")) or web_url(data.get("embed_url"))
         referer = web_url(data.get("referer") or data.get("referrer"))
         if not direct and not embed:
             raise ValueError("Provider returned no playable sources")

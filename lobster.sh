@@ -82,6 +82,8 @@ tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/lobster.XXXXXXXX") || exit 1
 images_cache_dir="$tmp_dir/images"
 partial_dir=''
 presence_pid=''
+previous_media_id=''
+previous_episode=''
 LOBSTER_UEBERZUG_SOCKET=''
 STATE=""
 
@@ -302,6 +304,9 @@ configuration() {
             response=""
             query=""
             choice=""
+            previous_media_id=''
+            previous_episode=''
+            resume_from=''
             return 0
         # Don't exit on rc="$FORWARD_CODE", it means rofi kb-custom-2 was pressed
         elif [ "$rc" -ne 0 ] && [ "$rc" -ne "$FORWARD_CODE" ]; then
@@ -336,7 +341,7 @@ configuration() {
             printf '%s\n' 'No seasons available.' >&2
             exit 1
         }
-        season_line=$(printf '%s\n' "$seasons" | launcher "Select a season: " "1")
+        season_line=$(printf '%s\n' "$seasons" | launcher "Select a season${previous_episode:+ ($previous_episode)}: " "1")
         rc=$?
         if [ "$rc" -eq "$BACK_CODE" ]; then
             STATE=MEDIA
@@ -354,7 +359,7 @@ configuration() {
             printf '%s\n' 'No episodes available.' >&2
             exit 1
         }
-        ep_line=$(printf '%s\n' "$episodes" | launcher "Select an episode: " "1")
+        ep_line=$(printf '%s\n' "$episodes" | launcher "Select an episode${previous_episode:+ ($previous_episode)}: " "1")
         rc=$?
         if [ "$rc" -eq "$BACK_CODE" ]; then
             STATE=SEASON
@@ -505,7 +510,7 @@ EOF
         if [ "$download" = true ] || [ "$player" = syncplay ]; then native_only=true; fi
         case "$media_id" in
             ia-* | tt*)
-                source_tool resolve "$media_id" "$media_type" "$season_id" "$data_id" "$quality" "$provider" "$native_only" >"$tmp_dir/source.json" || exit 1
+                source_tool resolve "$media_id" "$media_type" "$season_id" "$data_id" "$quality" "$provider" "$native_only" "$no_subs" >"$tmp_dir/source.json" || exit 1
                 source_tool playback "$subs_language" "$no_subs" "$quality" <"$tmp_dir/source.json" >"$tmp_dir/playback" || exit 1
                 ;;
             *)
@@ -548,7 +553,7 @@ EOF
         [ -z "$resume_from" ] || send_notification "Resuming from $resume_from"
     }
     history_write() {
-        "$lobster_python" "$script_dir/lobster_runtime.py" history "$histfile" "$media_id" "$media_type" "$@"
+        "$lobster_python" "$script_dir/lobster_runtime.py" history "$histfile" "$media_id" "$media_type" "$previous_media_id" "$@"
     }
     save_history() (
         if [ "$completed" = true ]; then
@@ -603,6 +608,24 @@ EOF
             image_link=$(printf '%s' "$choice" | cut -f5)
             api_media_id=$(printf '%s' "$choice" | cut -f6)
         fi
+        # Saved FlixHQ IDs predate the new catalogs. Let the viewer match the
+        # title and episode, then carry their time into the selected source.
+        case "$provider:$media_id" in
+            vidcloud:* | upcloud:* | *:ia-* | *:tt*) ;;
+            *)
+                previous_media_id=$media_id
+                if [ "$media_type" = tv ]; then previous_episode="$season_title, $episode_title"; fi
+                search "$title"
+                response=$(printf '%s\n' "$response" | awk -F '\t' -v type="$media_type" '$3 == type')
+                if [ -z "$response" ]; then
+                    printf 'No matching %s in this catalog for %s.\n' "$media_type" "$title" >&2
+                    exit 1
+                fi
+                printf 'Choose the new source for %s%s to resume at %s.\n' "$title" "${previous_episode:+ ($previous_episode)}" "$resume_from" >&2
+                main
+                return
+                ;;
+        esac
         keep_running=true
         STATE=PLAY
         loop
@@ -682,7 +705,7 @@ EOF
                 printf '\033]8;;vlc-x-callback://x-callback-url/stream?url=%s&sub=%s\007~ Tap to open VLC ~\033]8;;\007\n' "$video_link" "$first_sub"
                 sleep 5
                 ;;
-            *yncpla*) nohup "syncplay" "$video_link" -- --force-media-title="${displayed_title}" >/dev/null 2>&1 & ;;
+            syncplay) syncplay "$video_link" -- "--force-media-title=$displayed_title" ;;
             *) "$player" "$video_link" ;;
         esac
     }
@@ -782,7 +805,10 @@ EOF
             fi
             next_episode=""
             if [ -n "$position" ] && [ "$history" = "true" ]; then
-                save_history
+                if save_history; then
+                    previous_media_id=''
+                    previous_episode=''
+                fi
             fi
             prompt_to_continue
             case "$continue_choice" in
@@ -817,6 +843,8 @@ EOF
                     data_id=""
                     resume_from=""
                     continue_choice=""
+                    previous_media_id=''
+                    previous_episode=''
                     STATE=SEARCH
                     keep_running=false
                     return

@@ -6,7 +6,7 @@ local position, duration = 0, 0
 local function record(reason)
     position = mp.get_property_number("time-pos") or position
     duration = mp.get_property_number("duration") or duration
-    local file = io.open(progress_file, "w")
+    local file = io.open(progress_file, "wb")
     if file then
         file:write(string.format("%d %d %s\n", math.floor(position), math.floor(duration), reason))
         file:close()
