@@ -1,94 +1,6 @@
 #!/usr/bin/env sh
 
-LOBSTER_VERSION="4.6.7"
-
-### General Variables ###
-config_file="$HOME/.config/lobster/lobster_config.sh"
-lobster_editor=${VISUAL:-${EDITOR}}
-tmp_dir="${TMPDIR:-/tmp}/lobster" && mkdir -p "$tmp_dir"
-lobster_socket="${TMPDIR:-/tmp}/lobster.sock" # Used by mpv (check the play_video function)
-lobster_logfile="${TMPDIR:-/tmp}/lobster.log"
-applications="$HOME/.local/share/applications/lobster" # Used for external menus (for now just rofi)
-images_cache_dir="$tmp_dir/lobster-images"             # Used for storing downloaded images of movie covers
-STATE=""                                               # Used for main state machine
-
-# Constants
-nl='
-' # Literal newline for use in pattern matching
-# These are not arbitrary, but determined by rofi kb-custom-1 and kb-custom-2 exit codes
-BACK_CODE=10
-FORWARD_CODE=11
-API_URL="https://dec.eatmynerds.live"
-API_FALLBACK_URL="https://decrypt.broggl.farm"
-
-### Notifications ###
-command -v notify-send >/dev/null 2>&1 && notify="true" || notify="false" # check if notify-send is installed
-# send_notification [message] [timeout] [icon] [title]
-send_notification() {
-    [ "$json_output" = "true" ] && return
-    if [ "$use_external_menu" = "false" ] || [ -z "$use_external_menu" ]; then
-        [ -z "$4" ] && printf "\33[2K\r\033[1;34m%s\n\033[0m" "$1" && return
-        [ -n "$4" ] && printf "\33[2K\r\033[1;34m%s - %s\n\033[0m" "$1" "$4" && return
-    fi
-    [ -z "$2" ] && timeout=3000 || timeout="$2" # default timeout is 3 seconds
-    if [ "$notify" = "true" ]; then
-        [ -z "$3" ] && notify-send "$1" "$4" -t "$timeout" -h string:x-dunst-stack-tag:vol # the -h string:x-dunst-stack-tag:vol is used for overriding previous notifications
-        [ -n "$3" ] && notify-send "$1" "$4" -t "$timeout" -i "$3" -h string:x-dunst-stack-tag:vol
-    fi
-}
-
-### HTML Decoding ###
-command -v "hxunent" >/dev/null 2>&1 && hxunent="hxunent" || hxunent="tee /dev/null" # use hxunent if installed, else do nothing
-
-### Discord Rich Presence Variables ###
-# Note: experimental feature
-presence_client_id="1239340948048187472" # Discord Client ID
-# shellcheck disable=SC2154
-discord_ipc="${XDG_RUNTIME_DIR}/discord-ipc-0" # Discord IPC Socket (Could also be discord-ipc-1 if using arRPC afaik)
-handshook="$tmp_dir/handshook"                 # Indicates if the RPC handshake has been done
-ipclog="$tmp_dir/ipclog"                       # Logs the RPC events
-presence="$tmp_dir/presence"                   # Used by the rich presence function
-small_image="https://www.pngarts.com/files/9/Juvenile-American-Lobster-PNG-Transparent-Image.png"
-
-### OS Specific Variables ###
-separator=':'             # default value
-path_thing="\\"           # default value
-sed='sed'                 # default value
-ueberzugpp_tmp_dir="/tmp" # for some reason ueberzugpp only uses $TMPDIR on Darwin
-# shellcheck disable=SC2249
-case "$(uname -s)" in
-    MINGW* | *Msys) separator=';' && path_thing='' ;;
-    *arwin) sed="gsed" && ueberzugpp_tmp_dir="${TMPDIR:-/tmp}" ;;
-esac
-
-# Checks if any of the provided arguments are -e or --edit
-# If so, it will edit the config file
-# This was added for pure convenience (for me)
-if printf "%s" "$*" | grep -qE "\-\-edit|\-e" 2>/dev/null; then
-    #shellcheck disable=1090
-    . "${config_file}"
-    [ -z "$lobster_editor" ] && lobster_editor="nano"
-    "$lobster_editor" "$config_file"
-    exit 0
-fi
-
-### Cleanup Functions ###
-rpc_cleanup() {
-    pkill -f "nc -U $discord_ipc" >/dev/null
-    pkill -f "tail -f $presence" >/dev/null
-    rm "$handshook" "$ipclog" "$presence" >/dev/null
-}
-cleanup() {
-    [ "$debug" != "true" ] && rm -rf "$tmp_dir"
-    [ "$remove_tmp_lobster" = "true" ] && rm -rf "$tmp_dir"
-
-    if [ "$image_preview" = "true" ] && [ "$use_external_menu" = "false" ] && [ "$use_ueberzugpp" = "true" ]; then
-        killall ueberzugpp 2>/dev/null
-        rm -f "$ueberzugpp_tmp_dir"/ueberzugpp-*
-    fi
-    set +x && exec 2>&-
-}
-trap cleanup EXIT INT TERM
+LOBSTER_VERSION="5.0.0"
 
 ### Help Function ###
 usage() {
@@ -99,6 +11,8 @@ usage() {
   Options:
     -c, --continue
       Continue watching from current history
+    --clear-history, --delete-history
+      Clear saved viewing history
     -d, --download [path]
       Downloads movie or episode that is selected (if no path is provided, it defaults to the current directory)
     --discord, --discord-presence, --rpc, --presence
@@ -118,9 +32,9 @@ usage() {
     -n, --no-subs
       Disable subtitles
     -p, --provider
-      Specify the provider to watch from (if no provider is provided, it defaults to Vidcloud) (currently supported: Vidcloud, UpCloud)
+      Select a catalog or stream provider (default: auto)
     -q, --quality
-      Specify the video quality (if no quality is provided, it defaults to 1080)
+      Prefer a video height when the source offers quality choices
     -r, --recent [movies|tv]
       Lets you select from the most recent movies or tv shows (if no argument is provided, it defaults to movies)
     -s, --syncplay
@@ -132,7 +46,7 @@ usage() {
     -v, -V, --version
       Show the version of the script
     -x, --debug
-      Enable debug mode (prints out debug info to stdout and also saves it to \$TEMPDIR/lobster.log)
+      Write a debug trace to the temporary file printed on stderr
 
   Note:
     All arguments can be specified in the config file as well.
@@ -146,11 +60,84 @@ usage() {
 " "${0##*/}"
 }
 
+if [ "$#" -eq 1 ]; then
+    case $1 in
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        -v | -V | --version)
+            printf 'Lobster Version: %s\n' "$LOBSTER_VERSION"
+            exit 0
+            ;;
+        *) : ;;
+    esac
+fi
+
+### General Variables ###
+script_dir=$(CDPATH='' cd -P -- "$(dirname -- "$0")" && pwd) || exit 1
+config_file="${XDG_CONFIG_HOME:-$HOME/.config}/lobster/lobster_config.sh"
+lobster_editor=${VISUAL:-${EDITOR:-}}
+tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/lobster.XXXXXXXX") || exit 1
+images_cache_dir="$tmp_dir/images"
+partial_dir=''
+presence_pid=''
+LOBSTER_UEBERZUG_SOCKET=''
+STATE=""
+
+# Constants
+nl='
+' # Literal newline for use in pattern matching
+# These are not arbitrary, but determined by rofi kb-custom-1 and kb-custom-2 exit codes
+BACK_CODE=10
+FORWARD_CODE=11
+API_URL="https://dec.eatmynerds.live"
+API_FALLBACK_URL="https://decrypt.broggl.farm"
+
+### Notifications ###
+command -v notify-send >/dev/null 2>&1 && notify="true" || notify="false" # check if notify-send is installed
+# send_notification [message] [timeout] [icon] [title]
+send_notification() {
+    [ "$json_output" = "true" ] && return 0
+    if [ "$use_external_menu" = "false" ] || [ -z "$use_external_menu" ]; then
+        [ -z "$4" ] && printf "\33[2K\r\033[1;34m%s\n\033[0m" "$1" && return
+        [ -n "$4" ] && printf "\33[2K\r\033[1;34m%s - %s\n\033[0m" "$1" "$4" && return
+    fi
+    [ -z "$2" ] && timeout=3000 || timeout="$2" # default timeout is 3 seconds
+    if [ "$notify" = "true" ]; then
+        [ -z "$3" ] && notify-send "$1" "$4" -t "$timeout" -h string:x-dunst-stack-tag:vol # the -h string:x-dunst-stack-tag:vol is used for overriding previous notifications
+        [ -n "$3" ] && notify-send "$1" "$4" -t "$timeout" -i "$3" -h string:x-dunst-stack-tag:vol
+    fi
+}
+
+### HTML Decoding ###
+command -v "hxunent" >/dev/null 2>&1 && hxunent="hxunent" || hxunent="tee /dev/null" # use hxunent if installed, else do nothing
+
+sed='sed'
+ueberzugpp_tmp_dir=${TMPDIR:-/tmp}
+case "$(uname -s)" in
+    Darwin) sed=gsed ;;
+    *) : ;;
+esac
+
+cleanup() {
+    [ -z "$presence_pid" ] || kill "$presence_pid" 2>/dev/null
+    if [ -n "$partial_dir" ]; then
+        rm -f "$partial_dir/video.mkv"
+        rmdir "$partial_dir" 2>/dev/null || :
+    fi
+    [ -z "$LOBSTER_UEBERZUG_SOCKET" ] || ueberzugpp cmd -s "$LOBSTER_UEBERZUG_SOCKET" -a exit 2>/dev/null
+    [ "$remove_tmp_lobster" = "false" ] || rm -rf "$tmp_dir"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 ### Dependencies Check ###
 dep_ch() {
     for dep; do
         if ! command -v "$dep" >/dev/null; then
-            send_notification "Program \"$dep\" not found. Please install it."
+            printf 'lobster: %s is required for this operation.\n' "$dep" >&2
             exit 1
         fi
     done
@@ -168,10 +155,9 @@ configuration() {
     [ -z "$base" ] && base="flixhq.to"
     [ -z "$player" ] && player="mpv"
     [ -z "$download_dir" ] && download_dir="$PWD"
-    [ -z "$provider" ] && provider="Vidcloud"
+    [ -z "$provider" ] && provider="auto"
     [ -z "$subs_language" ] && subs_language="english"
-    subs_language="$(printf "%s" "$subs_language" | cut -c2-)"
-    [ -z "$histfile" ] && histfile="$data_dir/lobster_history.txt" && mkdir -p "$(dirname "$histfile")"
+    [ -n "$histfile" ] || histfile="$data_dir/lobster_history.txt"
     [ -z "$history" ] && history=false
     [ -z "$use_external_menu" ] && use_external_menu="false"
     [ -z "$image_preview" ] && image_preview="false"
@@ -189,83 +175,49 @@ configuration() {
     [ -z "$remove_tmp_lobster" ] && remove_tmp_lobster="true"
     [ -z "$json_output" ] && json_output="false"
     [ -z "$discord_presence" ] && discord_presence="false"
-    case "$(uname -s)" in
-        MINGW* | *Msys)
-            if [ -z "$watchlater_dir" ]; then
-                # shellcheck disable=SC2154
-                case "$(command -v "$player")" in
-                    *scoop*) watchlater_dir="$HOMEPATH/scoop/apps/mpv/current/portable_config/watch_later/" ;;
-                    *) watchlater_dir="$LOCALAPPDATA/mpv/watch_later" ;;
-                esac
-            fi
-            ;;
-        *) [ -z "$watchlater_dir" ] && watchlater_dir="$tmp_dir/watchlater" && mkdir -p "$watchlater_dir" ;;
-    esac
 }
 
-# The reason I use additional file descriptors is because of the use of tee
-# which when piped into would hijack the terminal, which was unwanted behavior
-# since there are SSH use cases for mpv and since I wanted to have a logging mechanism
-exec 3>&1 4>&2 1>"$lobster_logfile" 2>&1
 {
-    # check that the necessary programs are installed
-    dep_ch "grep" "$sed" "curl" "fzf" || true
-    if [ "$use_external_menu" = "true" ]; then
-        dep_ch "rofi" || true
-    fi
-    if [ "$player" = "mpv" ]; then
-        dep_ch "awk" "nc" || true
-    fi
-
     ### Launchers stuff (rofi, fzf, etc.) ###
-    generate_desktop() {
-        cat <<EOF
-[Desktop Entry]
-Name=$1
-Exec=echo %k %c
-Icon=$2
-Type=Application
-Categories=lobster;
-EOF
+    # fzf --expect writes the key on its own line. Native Windows fzf
+    # uses CRLF. Preserve the exit status while normalizing the selection.
+    fzf_pick() {
+        picked=$(fzf --bind shift-right:accept --expect=shift-left --cycle --reverse "$@")
+        status=$?
+        [ "$status" -eq 0 ] || return "$status"
+        picked=$(printf '%s' "$picked" | tr -d '\r')
+        case $picked in
+            shift-left"$nl"*)
+                printf '%s\n' "${picked#*"$nl"}"
+                return "$BACK_CODE"
+                ;;
+            shift-left) return "$BACK_CODE" ;;
+            "$nl"*) picked=${picked#"$nl"} ;;
+            *) : ;; # Non-interactive fzf filters return just the selected row.
+        esac
+        printf '%s\n' "$picked"
     }
-    # A launcher is a utility used to select an option from a list (fzf, rofi)
-    # launcher [prompt] [columns-to-display]
     launcher() {
         case "$use_external_menu" in
             "true")
-                [ -z "$2" ] && rofi -kb-mode-next "" -kb-mode-previous "" -kb-custom-1 Shift+Left -kb-custom-2 Shift+Right -sort -dmenu -i -width 1500 -p "" -mesg "$1"
-                [ -n "$2" ] && rofi -kb-mode-next "" -kb-mode-previous "" -kb-custom-1 Shift+Left -kb-custom-2 Shift+Right -sort -dmenu -i -width 1500 -p "" -mesg "$1" -display-columns "$2"
-                # Gives rc=10 on pressing kb-custom-1 and rc=11 on pressing kb-custom-2
+                prompt=$1
+                columns=$2
+                set -- -kb-mode-next "" -kb-mode-previous "" -kb-custom-1 Shift+Left -kb-custom-2 Shift+Right -sort -dmenu -i -p "" -mesg "$prompt"
+                [ -z "$columns" ] || set -- "$@" -display-columns "$columns"
+                rofi "$@"
                 rc=$?
                 ;;
             *)
-                [ -z "$2" ] && fzf_out=$(fzf --bind "shift-right:accept" --expect=shift-left --cycle --reverse --prompt "$1")
-                [ -n "$2" ] && fzf_out=$(fzf --bind "shift-right:accept" --expect=shift-left --cycle --reverse --prompt "$1" --with-nth "$2" -d "\t")
+                prompt=$1
+                columns=$2
+                set -- --prompt "$prompt"
+                [ -z "$columns" ] || set -- "$@" --with-nth "$columns" -d '\t'
+                fzf_pick "$@"
                 rc=$?
-                # Uses fzf expect to look for back button press
-                case $fzf_out in
-                    shift-left"$nl"*)
-                        rc="$BACK_CODE"
-                        fzf_out=${fzf_out#*"$nl"}
-                        ;;
-                    "$nl"*) fzf_out=${fzf_out#"$nl"} ;;
-                    *) exit 1 ;; # Should not reach here
-                esac
-                printf '%s\n' "$fzf_out"
                 ;;
         esac
         return "$rc"
     }
-    # helper function to be able to display only an "nth" column in fzf/rofi without altering the stdin
-    nth() {
-        stdin=$(cat -)
-        [ -z "$stdin" ] && return 1
-        prompt="$1"
-        [ $# -ne 1 ] && shift
-        line=$(printf "%s" "$stdin" | $sed -nE "s@^(.*)\t[0-9:]*\t[0-9]*\t(tv|movie)(.*)@\1 (\2)\t\3@p" | cut -f1-3,6,7 | tr '\t' '|' | launcher "$prompt" | cut -d "|" -f 1)
-        [ -n "$line" ] && printf "%s" "$stdin" | $sed -nE "s@^$line\t(.*)@\1@p" || exit 1
-    }
-
     ### User Prompts ###
     prompt_to_continue() {
         if [ "$media_type" = "tv" ]; then
@@ -280,7 +232,7 @@ EOF
     ### Searching/Selecting ###
     get_input() {
         if [ "$use_external_menu" = "false" ]; then
-            printf "Search Movie/TV Show: " && read -r query
+            printf "Search Movie/TV Show: " >&2 && read -r query
         else
             if [ -n "$rofi_prompt_config" ]; then
                 query=$(printf "" | rofi -kb-mode-next "" -kb-mode-previous "" -kb-custom-1 Shift+Left -theme "$rofi_prompt_config" -sort -dmenu -i -width 1500 -p "" -mesg "Search Movie/TV Show")
@@ -291,16 +243,32 @@ EOF
         rc=$?
         # rofi return exit code 1 when user submits custom text, so check >1 for exit
         [ "$rc" -gt 1 ] && exit 0
-        [ -n "$query" ] && query=$(echo "$query" | tr ' ' '-')
         if [ -z "$query" ]; then
             send_notification "Error" "1000" "" "No query provided"
             exit 1
         fi
     }
-    search() {
-        response=$(curl -s "https://${base}/search/$1" | $sed ':a;N;$!ba;s/\n//g;s/class="flw-item"/\n/g' |
+    source_tool() {
+        operation=$1
+        shift
+        "$lobster_python" "$script_dir/lobster_sources.py" "$operation" "$tmp_dir" "$@"
+    }
+    legacy_search() {
+        response=$(curl -qfsSL --connect-timeout 5 --max-time 16 "https://${base}/search/$1" | $sed ':a;N;$!ba;s/\n//g;s/class="flw-item"/\n/g' |
             $sed -nE "s@.*img data-src=\"([^\"]*)\".*<a href=\"/((tv|movie)/watch-[^\"]*-([0-9]*))\".*title=\"([^\"]*)\".*class=\"fdi-item\">([^<]*)</span>.*@\1\t\4\t\3\t\5 [\6]\t\2@p")
-        [ -z "$response" ] && send_notification "Error" "1000" "" "No results found" && exit 1
+    }
+    search() {
+        case "$provider" in
+            vidcloud | upcloud)
+                slug=$(source_tool slug "$1") || exit 1
+                legacy_search "$slug"
+                [ -n "$response" ] || {
+                    printf '%s\n' 'Legacy catalog unavailable or empty. Try --provider auto.' >&2
+                    exit 1
+                }
+                ;;
+            *) response=$(source_tool catalog "$provider" search "$1") || exit 1 ;;
+        esac
     }
     choose_search() {
         if [ -z "$response" ]; then
@@ -312,43 +280,21 @@ EOF
     }
     choose_media() {
         if [ "$image_preview" = "true" ]; then
-            if [ "$use_external_menu" = "false" ] && [ "$use_ueberzugpp" = "true" ]; then
-                command -v "ueberzugpp" >/dev/null || send_notification "Please install ueberzugpp if you want to use it for image previews"
-                use_ueberzugpp="false"
-            fi
+            if [ "$use_external_menu" = false ] && [ "$use_ueberzugpp" = true ]; then dep_ch ueberzugpp; fi
             maybe_download_thumbnails "$response"
             select_desktop_entry ""
             rc=$?
-
-            choice=$(printf "%s\n" "$response" | awk -F '\t' -v id="$media_id" '$2 == id { print; exit }')
-            image_link=$(printf "%s" "$choice" | cut -f1)
-            media_id=$(printf "%s" "$choice" | cut -f2)
-            media_type=$(printf "%s" "$choice" | cut -f3)
-            title=$(printf "%s" "$choice" | cut -f4 | $sed -nE "s@(.*) \[.*\]@\1@p")
-            api_media_id=$(printf "%s" "$choice" | cut -f5)
+            choice=$(printf '%s\n' "$response" | awk -F '\t' -v id="$media_id" -v type="$media_type" '$2==id && $3==type {print; exit}')
         else
-            if [ "$use_external_menu" = "true" ]; then
-                choice=$(printf "%s" "$response" | rofi -kb-mode-next "" -kb-mode-previous "" -kb-custom-1 Shift+Left -kb-custom-2 Shift+Right -dmenu -i -p "" -mesg "Choose a Movie or TV Show" -display-columns 4)
-                rc=$?
-            else
-                choice=$(printf "%s" "$response" | fzf --bind "shift-right:accept" --expect=shift-left --cycle --reverse --with-nth 4 -d "\t" --header "Choose a Movie or TV Show")
-                rc=$?
-                # Check for back-button
-                case $choice in
-                    shift-left"$nl"*)
-                        rc="$BACK_CODE"
-                        choice=${choice#*"$nl"}
-                        ;;
-                    "$nl"*) choice=${choice#*"$nl"} ;;
-                    *) exit 1 ;;
-                esac
-            fi
-            image_link=$(printf "%s" "$choice" | cut -f1)
-            media_id=$(printf "%s" "$choice" | cut -f2)
-            media_type=$(printf "%s" "$choice" | cut -f3)
-            title=$(printf "%s" "$choice" | cut -f4 | $sed -nE "s@(.*) \[.*\]@\1@p")
-            api_media_id=$(printf "%s" "$choice" | cut -f5)
+            choice=$(printf '%s\n' "$response" | launcher "Choose a movie or TV show: " "4")
+            rc=$?
         fi
+        image_link=$(printf '%s' "$choice" | cut -f1)
+        media_id=$(printf '%s' "$choice" | cut -f2)
+        media_type=$(printf '%s' "$choice" | cut -f3)
+        label=$(printf '%s' "$choice" | cut -f4)
+        title=${label% \[*\]}
+        api_media_id=$(printf '%s' "$choice" | cut -f5)
 
         # Check if back button pressed
         if [ "$rc" -eq "$BACK_CODE" ]; then
@@ -369,125 +315,98 @@ EOF
             STATE="PLAY"
         fi
     }
+    season_rows() {
+        case "$media_id" in
+            tt* | ia-*) source_tool seasons "$media_id" "" ;;
+            *) curl -qfsSL --connect-timeout 5 --max-time 16 "https://$base/ajax/v2/tv/seasons/$media_id" |
+                $sed -nE 's@.*href=".*-([0-9]*)">(.*)</a>@\2\t\1@p' ;;
+        esac
+    }
+    episode_rows() {
+        case "$media_id" in
+            tt* | ia-*) source_tool episodes "$media_id" "$season_id" ;;
+            *) curl -qfsSL --connect-timeout 5 --max-time 16 "https://$base/ajax/v2/season/episodes/$season_id" |
+                $sed ':a;N;$!ba;s/\n//g;s/class="nav-item"/\n/g' |
+                $sed -nE 's@.*data-id="([0-9]*)".*title="([^"]*)">.*@\2\t\1@p' | $hxunent ;;
+        esac
+    }
     choose_season() {
-        season_line=$(
-            curl -s "https://${base}/ajax/v2/tv/seasons/${media_id}" |
-                $sed -nE 's@.*href=".*-([0-9]*)">(.*)</a>@\2\t\1@p' |
-                launcher "Select a season: " "1"
-        )
+        seasons=$(season_rows) || exit 1
+        [ -n "$seasons" ] || {
+            printf '%s\n' 'No seasons available.' >&2
+            exit 1
+        }
+        season_line=$(printf '%s\n' "$seasons" | launcher "Select a season: " "1")
         rc=$?
         if [ "$rc" -eq "$BACK_CODE" ]; then
-            STATE="MEDIA"
-            return 0
-        elif [ "$rc" -ne 0 ] && [ "$rc" -ne "$FORWARD_CODE" ]; then
-            exit 0
+            STATE=MEDIA
+            return
         fi
-
-        [ -z "$season_line" ] && exit 1
-
+        if [ "$rc" -ne 0 ] && [ "$rc" -ne "$FORWARD_CODE" ]; then exit 0; fi
+        [ -n "$season_line" ] || exit 1
         season_title=$(printf '%s' "$season_line" | cut -f1)
         season_id=$(printf '%s' "$season_line" | cut -f2)
-        STATE="EPISODE"
+        STATE=EPISODE
     }
     choose_episode() {
-        ep_line=$(
-            curl -s "https://${base}/ajax/v2/season/episodes/${season_id}" |
-                $sed ':a;N;$!ba;s/\n//g;s/class="nav-item"/\n/g' |
-                $sed -nE 's@.*data-id="([0-9]*)".*title="([^"]*)">.*@\2\t\1@p' |
-                $hxunent |
-                launcher "Select an episode: " "1"
-        )
+        episodes=$(episode_rows) || exit 1
+        [ -n "$episodes" ] || {
+            printf '%s\n' 'No episodes available.' >&2
+            exit 1
+        }
+        ep_line=$(printf '%s\n' "$episodes" | launcher "Select an episode: " "1")
         rc=$?
-
         if [ "$rc" -eq "$BACK_CODE" ]; then
-            STATE="SEASON"
-            return 0
-        elif [ "$rc" -ne 0 ] && [ "$rc" -ne "$FORWARD_CODE" ]; then
-            exit 0
+            STATE=SEASON
+            return
         fi
-
+        if [ "$rc" -ne 0 ] && [ "$rc" -ne "$FORWARD_CODE" ]; then exit 0; fi
+        [ -n "$ep_line" ] || exit 1
         episode_title=$(printf '%s' "$ep_line" | cut -f1)
         data_id=$(printf '%s' "$ep_line" | cut -f2)
-
-        episode_id=$(
-            curl -s "https://${base}/ajax/v2/episode/servers/${data_id}" |
-                $sed ':a;N;$!ba;s/\n//g;s/class="nav-item"/\n/g' |
-                $sed -nE 's@.*data-id="([0-9]*)".*title="([^"]*)".*@\1\t\2@p' |
-                grep "$provider" | cut -f1 | head -n1
-        )
-
-        keep_running="true"
-        STATE="PLAY"
+        episode_id=$data_id
+        keep_running=true
+        STATE=PLAY
     }
     next_episode_exists() {
-        episodes_list=$(curl -s "https://${base}/ajax/v2/season/episodes/${season_id}" | $sed ':a;N;$!ba;s/\n//g;s/class="nav-item"/\n/g' |
-            $sed -nE "s@.*data-id=\"([0-9]*)\".*title=\"([^\"]*)\">.*@\2\t\1@p" | $hxunent)
-        next_episode=$(printf "%s" "$episodes_list" | $sed -n "/$data_id/{n;p;}")
-        [ -n "$next_episode" ] && return
-        tmp_season_id=$(curl -s "https://${base}/ajax/v2/tv/seasons/${media_id}" | $sed -n "/href=\".*-$season_id/{n;n;n;n;p;}" | $sed -nE "s@.*href=\".*-([0-9]*)\">(.*)</a>@\2\t\1@p")
-        [ -z "$tmp_season_id" ] && return
-        season_title=$(printf "%s" "$tmp_season_id" | cut -f1)
-        season_id=$(printf "%s" "$tmp_season_id" | cut -f2)
-        next_episode=$(curl -s "https://${base}/ajax/v2/season/episodes/${season_id}" | $sed ':a;N;$!ba;s/\n//g;s/class="nav-item"/\n/g' |
-            $sed -nE "s@.*data-id=\"([0-9]*)\".*title=\"([^\"]*)\">.*@\2\t\1@p" | $hxunent | head -1)
-        [ -n "$next_episode" ] && return
+        episodes=$(episode_rows) || exit 1
+        next_episode=$(printf '%s\n' "$episodes" | awk -F '\t' -v id="$data_id" 'found {print; exit} $2 == id {found=1}')
+        [ -z "$next_episode" ] || return 0
+        seasons=$(season_rows) || exit 1
+        following=$(printf '%s\n' "$seasons" | awk -F '\t' -v id="$season_id" 'found {print; exit} $2 == id {found=1}')
+        [ -n "$following" ] || return 0
+        season_title=$(printf '%s' "$following" | cut -f1)
+        season_id=$(printf '%s' "$following" | cut -f2)
+        episodes=$(episode_rows) || exit 1
+        next_episode=$(printf '%s\n' "$episodes" | head -n 1)
     }
 
     ### Image Preview ###
-    maybe_download_thumbnails() {
-        # Only downloads thumbnails again if every thumbnail is not already in images_cache_dir
-        need_dl=0
-        tab="$(printf '\t')"
-
-        # keep the while-loop in the current shell
-        while IFS="$tab" read -r cover_url id type title _; do
-            [ -z "$cover_url" ] && continue # skip empty lines
-            poster="$images_cache_dir/  $title ($type)  $id.jpg"
-            [ ! -f "$poster" ] && need_dl=1 && break # one miss is enough
-        done <<EOF
-$1
-EOF
-
-        if [ "$need_dl" -eq 1 ]; then
-            rm -f "$images_cache_dir"/* 2>/dev/null
-            download_thumbnails "$1"
-        fi
-    }
     poster_path_for_media() {
-        printf "%s/  %s (%s)  %s.jpg\n" "$images_cache_dir" "$1" "$2" "$3"
+        poster_id=$(printf '%s' "$3" | tr -c 'a-zA-Z0-9_-' '_')
+        printf '%s/%s-%s.jpg\n' "$images_cache_dir" "$2" "$poster_id"
     }
-    download_thumbnails() {
-        pids=""
-        tab="$(printf '\t')"
-
-        # run the while-loop in the current shell
+    maybe_download_thumbnails() {
+        mkdir -p "$images_cache_dir" || exit 1
+        tab=$(printf '\t')
+        count=0
         while IFS="$tab" read -r cover_url id type title _; do
-            [ -z "$cover_url" ] && continue                    # skip empty lines
-            printf '%s\n' "$cover_url" >"$tmp_dir/image_links" # For Discord rich presence
-
-            # Sets res to 1000x1000
-            cover_url=$(printf '%s\n' "$cover_url" |
-                sed -E 's:/[0-9]+x[0-9]+/:/1000x1000/:')
-
+            case "$cover_url" in
+                https://* | http://*) ;;
+                *) continue ;;
+            esac
             poster_path=$(poster_path_for_media "$title" "$type" "$id")
-            curl -s -o "$poster_path" "$cover_url" &
-            pids="$pids $!"
-
-            if [ "$use_external_menu" = "true" ]; then
-                entry="$tmp_dir/applications/$id.desktop"
-                # The reason for the spaces is so that only the title can be displayed when using rofi
-                # or fzf, while still keeping the id and type in the string after it's selected
-                generate_desktop "$title ($type)  $id" "$poster_path" >"$entry" &
-                pids="$pids $!"
+            [ -s "$poster_path" ] && continue
+            curl -fsSL --connect-timeout 4 --max-time 12 --output "$poster_path" -- "$cover_url" 2>/dev/null &
+            count=$((count + 1))
+            if [ "$count" -eq 8 ]; then
+                wait
+                count=0
             fi
         done <<EOF
 $1
 EOF
-
-        # Wait for background jobs to finish
-        for pid in $pids; do
-            wait "$pid" 2>/dev/null
-        done
+        wait
     }
     # defaults to chafa
     image_preview_fzf() {
@@ -503,7 +422,7 @@ EOF
         )
 
         if [ "$use_ueberzugpp" = "true" ]; then
-            UB_PID_FILE="$tmp_dir.$(uuidgen)"
+            UB_PID_FILE="$tmp_dir/ueberzug.pid"
             if [ -z "$ueberzug_output" ]; then
                 ueberzugpp layer --no-stdin --silent --use-escape-codes --pid-file "$UB_PID_FILE"
             else
@@ -511,17 +430,8 @@ EOF
             fi
             UB_PID="$(cat "$UB_PID_FILE")"
             LOBSTER_UEBERZUG_SOCKET="$ueberzugpp_tmp_dir/ueberzugpp-$UB_PID.socket"
-            choice=$(printf "%s\n" "$preview_input" | fzf --bind "shift-right:accept" --expect=shift-left --cycle -i -q "$1" --cycle --preview-window="$preview_window_size" --preview="ueberzugpp cmd -s $LOBSTER_UEBERZUG_SOCKET -i fzfpreview -a add -x $ueberzug_x -y $ueberzug_y --max-width $ueberzug_max_width --max-height $ueberzug_max_height -f {1}" --reverse --with-nth 2 -d "$(printf '\t')")
+            choice=$(printf '%s\n' "$preview_input" | fzf_pick -i -q "$1" --preview-window="$preview_window_size" --preview="ueberzugpp cmd -s $LOBSTER_UEBERZUG_SOCKET -i fzfpreview -a add -x $ueberzug_x -y $ueberzug_y --max-width $ueberzug_max_width --max-height $ueberzug_max_height -f {1}" --with-nth 2 -d "$(printf '\t')")
             rc=$?
-
-            case $choice in
-                shift-left"$nl"*)
-                    rc="$BACK_CODE"
-                    choice=${choice#*"$nl"}
-                    ;;
-                "$nl"*) choice=${choice#*"$nl"} ;;
-                *) exit 1 ;;
-            esac
             ueberzugpp cmd -s "$LOBSTER_UEBERZUG_SOCKET" -a exit
         else
             dep_ch "chafa" || true
@@ -532,43 +442,35 @@ EOF
             else
                 chafa_cmd="chafa --format symbols --polite on --animate off $fmt $dim"
             fi
-            choice=$(printf "%s\n" "$preview_input" | fzf \
-                --bind "shift-right:accept" --expect=shift-left --cycle -i -q "$1" \
-                --preview-window="$preview_window_size" \
-                --preview="$chafa_cmd {1}" \
-                --reverse --with-nth 2 -d "$(printf '\t')")
+            choice=$(printf '%s\n' "$preview_input" | fzf_pick -i -q "$1" \
+                --preview-window="$preview_window_size" --preview="$chafa_cmd {1}" \
+                --with-nth 2 -d "$(printf '\t')")
             rc=$?
-
-            case $choice in
-                shift-left"$nl"*)
-                    rc="$BACK_CODE"
-                    choice=${choice#*"$nl"}
-                    ;;
-                "$nl"*) choice=${choice#*"$nl"} ;;
-                *) exit 1 ;;
-            esac
         fi
         return "$rc"
     }
     select_desktop_entry() {
         if [ "$use_external_menu" = "true" ]; then
-            if [ -n "$image_config_path" ]; then
-                rofi_out=$(rofi -show drun -drun-categories lobster -filter "$1" -show-icons -theme "$image_config_path")
-            else
-                rofi_out=$(rofi -show drun -drun-categories lobster -filter "$1" -show-icons)
-            fi
-            rc=$?
-            choice=$(echo "$rofi_out" | $sed -nE "s@.*/([0-9]*)\.desktop@\1@p") 2>/dev/null
-
-            [ -z "$choice" ] && exit 0
-
-            media_id=$(printf "%s" "$choice" | cut -d\  -f1)
-            title=$(printf "%s" "$choice" | $sed -nE "s@[0-9]* (.*) \((tv|movie)\)@\1@p")
-            media_type=$(printf "%s" "$choice" | $sed -nE "s@[0-9]* (.*) \((tv|movie)\)@\2@p")
+            # Rofi's icon field is separate from the display text. Request the
+            # zero-based row index so titles and source IDs can be arbitrary.
+            set -- -dmenu -i -show-icons -format i -p "Choose a title"
+            [ -z "$image_config_path" ] || set -- "$@" -theme "$image_config_path"
+            index=$(
+                while IFS="$(printf '\t')" read -r _ id type title _; do
+                    poster=$(poster_path_for_media "$title" "$type" "$id")
+                    printf '%s (%s)\000icon\037%s\n' "$title" "$type" "$poster"
+                done <<EOF | rofi "$@"
+$response
+EOF
+            ) || exit 0
+            case "$index" in '' | *[!0-9]*) exit 0 ;; *) : ;; esac
+            choice=$(printf '%s\n' "$response" | sed -n "$((index + 1))p")
+            media_id=$(printf '%s' "$choice" | cut -f2)
+            media_type=$(printf '%s' "$choice" | cut -f3)
+            rc=0
         else
             image_preview_fzf "$1"
             rc=$?
-            tput reset
             media_id=$(printf "%s" "$choice" | cut -f3)
             media_type=$(printf "%s" "$choice" | cut -f4)
             title=$(printf "%s" "$choice" | cut -f5)
@@ -576,428 +478,308 @@ EOF
         return "$rc"
     }
 
-    ### Scraping/Decryption ###
-    get_embed() {
-        if [ "$media_type" = "movie" ]; then
-            movie_page="https://${base}"$(curl -s "https://${base}/ajax/movie/episodes/${media_id}" |
-                $sed ':a;N;$!ba;s/\n//g;s/class="nav-item"/\n/g' | $sed -nE "s@.*href=\"([^\"]*)\"[[:space:]]*title=\"${provider}\".*@\1@p")
-            episode_id=$(printf "%s" "$movie_page" | $sed -nE "s_.*-([0-9]*)\.([0-9]*)\$_\2_p")
+    legacy_resolve() {
+        case "$provider" in upcloud) server=UpCloud ;; *) server=Vidcloud ;; esac
+        if [ "$media_type" = movie ]; then
+            page=$(curl -qfsSL --connect-timeout 5 --max-time 16 "https://$base/ajax/movie/episodes/$media_id") || return 1
+            episode_id=$(printf '%s\n' "$page" | $sed ':a;N;$!ba;s/\n//g;s/class="nav-item"/\n/g' |
+                $sed -nE "s@.*href=\"[^\"]*\.([0-9]+)\"[[:space:]]*title=\"$server\".*@\1@p" | head -n 1)
+        elif [ -n "$data_id" ]; then
+            page=$(curl -qfsSL --connect-timeout 5 --max-time 16 "https://$base/ajax/v2/episode/servers/$data_id") || return 1
+            episode_id=$(printf '%s\n' "$page" | $sed ':a;N;$!ba;s/\n//g;s/class="nav-item"/\n/g' |
+                $sed -nE "s@.*data-id=\"([0-9]+)\".*title=\"$server\".*@\1@p" | head -n 1)
         fi
-
-        embed_link=$(curl -s "https://${base}/ajax/episode/sources/${episode_id}" | $sed -nE "s_.*\"link\":\"([^\"]*)\".*_\1_p")
-        if [ -z "$embed_link" ]; then
-            send_notification "Error" "Could not get embed link"
-            exit 1
-        fi
+        [ -n "$episode_id" ] || return 1
+        embed_link=$(curl -qfsSL --connect-timeout 5 --max-time 16 "https://$base/ajax/episode/sources/$episode_id" |
+            source_tool legacy-link) || return 1
+        body=$(source_tool legacy-request "$embed_link" "$api_media_id") || return 1
+        for resolver in "$API_URL" "$API_FALLBACK_URL"; do
+            curl -qfsSL --connect-timeout 5 --max-time 12 -H 'Content-Type: application/json' \
+                --data-binary "$body" "$resolver" >"$tmp_dir/source.json" || continue
+            source_tool playback "$subs_language" "$no_subs" "$quality" <"$tmp_dir/source.json" >"$tmp_dir/playback" && return 0
+        done
+        return 1
     }
-
-    extract_from_embed() {
-        json_data=$(curl -s -X POST "${API_URL}" \
-            -H "Content-Type: application/json" \
-            -d "{\"url\": \"${embed_link}\", \"mediaId\": \"${api_media_id}\"}")
-        video_link=$(printf "%s" "$json_data" | $sed -nE "s_.*\"file\":\"([^\"]*\.m3u8)\".*_\1_p" | head -n 1)
-
-        if [ -z "$video_link" ]; then
-            send_notification "Using ${API_URL} failed, using ${API_FALLBACK_URL} instead"
-
-            json_data=$(curl -s -X POST "${API_FALLBACK_URL}" \
-                -H "Content-Type: application/json" \
-                -d "{\"url\": \"${embed_link}\", \"mediaId\": \"${api_media_id}\"}")
-            video_link=$(printf "%s" "$json_data" | $sed -nE "s_.*\"file\":\"([^\"]*\.m3u8)\".*_\1_p" | head -n 1)
+    resolve_media() {
+        native_only=false
+        if [ "$download" = true ] || [ "$player" = syncplay ]; then native_only=true; fi
+        case "$media_id" in
+            ia-* | tt*)
+                source_tool resolve "$media_id" "$media_type" "$season_id" "$data_id" "$quality" "$provider" "$native_only" >"$tmp_dir/source.json" || exit 1
+                source_tool playback "$subs_language" "$no_subs" "$quality" <"$tmp_dir/source.json" >"$tmp_dir/playback" || exit 1
+                ;;
+            *)
+                legacy_resolve || {
+                    printf '%s\n' 'Legacy source unavailable. Search again with --provider auto.' >&2
+                    exit 1
+                }
+                ;;
+        esac
+        if [ "$json_output" = true ]; then
+            cat "$tmp_dir/source.json"
+            exit 0
         fi
-
-        if [ -z "$video_link" ] && [ "$json_output" != "true" ]; then
-            send_notification "Error" "3000" "" "No sources returned, please try again later"
-            exit 1
-        fi
-
-        [ -n "$quality" ] && video_link=$(printf "%s" "$video_link" | sed -e "s|/playlist.m3u8|/$quality/index.m3u8|")
-
-        [ "$json_output" = "true" ] && printf "%s\n" "$json_data" && exit 0
-
-        if [ "$no_subs" = "true" ]; then
-            send_notification "Continuing without subtitles"
-        else
-            subs_links=$(printf "%s" "$json_data" | tr '{' '\n' | $sed -n "s/.*\"file\":\"\([^\"]*\)\".*\"label\":\"[^\"]*${subs_language}[^\"]*\".*/\1/Ip")
-
-            if [ -z "$subs_links" ]; then
-                send_notification "No subtitles found for language '$subs_language'"
-                subs_arg=""
-            else
-                subs_arg="--sub-file"
-                num_subs=$(printf "%s" "$subs_links" | wc -l | tr -d ' ')
-
-                if [ "$num_subs" -gt 0 ]; then
-                    subs_links=$(printf "%s" "$subs_links" | sed -e "s/:/\\$path_thing:/g" -e "H;1h;\$!d;x;y/\n/$separator/" -e "s/$separator\$//")
-                    subs_arg="--sub-files"
-                fi
+        {
+            IFS= read -r video_link
+            IFS= read -r browser_url
+            IFS= read -r referer
+            subtitle_urls=$(cat)
+        } <"$tmp_dir/playback"
+        if [ -n "$browser_url" ]; then
+            if [ "$native_only" = true ]; then
+                printf '%s\n' 'This selection uses a browser. Select Cineruv or Archive for native playback and downloads.' >&2
+                exit 1
             fi
+            if [ "$provider" != vidsrc ]; then
+                choice=$(printf '%s\n' 'Open VidSrc in browser' 'Exit' | launcher 'Native stream unavailable: ')
+                [ "$choice" = 'Open VidSrc in browser' ] || exit 0
+            fi
+            printf 'Opening browser player: %s\n' "$browser_url" >&2
+            source_tool open "$browser_url"
+            exit "$?"
         fi
+        [ -n "$video_link" ] || exit 1
     }
 
     check_history() {
-        if [ ! -f "$histfile" ]; then
-            if [ "$image_preview" = "true" ]; then
-                send_notification "Now Playing" "5000" "$images_cache_dir/  $title ($media_type)  $media_id.jpg" "$title"
-            elif [ "$json_output" != "true" ]; then
-                send_notification "Now Playing" "5000" "" "$title"
+        [ "$history" = "true" ] && [ -s "$histfile" ] || return 0
+        resume_from=$(awk -F '\t' -v id="$media_id" -v type="$media_type" -v ep="$data_id" \
+            '$3 == id && $4 == type && (type == "movie" || $9 == ep) { print $2; exit }' "$histfile")
+        [ -z "$resume_from" ] || send_notification "Resuming from $resume_from"
+    }
+    history_write() {
+        "$lobster_python" "$script_dir/lobster_runtime.py" history "$histfile" "$media_id" "$media_type" "$@"
+    }
+    save_history() (
+        if [ "$completed" = true ]; then
+            if [ "$media_type" = movie ]; then
+                history_write
+                return
             fi
-            return
+            next_episode_exists
+            if [ -z "$next_episode" ]; then
+                history_write
+                return
+            fi
+            position=00:00:00
+            episode_title=$(printf '%s' "$next_episode" | cut -f1)
+            data_id=$(printf '%s' "$next_episode" | cut -f2)
+            episode_id=$data_id
         fi
-        case $media_type in
-            movie)
-                if grep -q "$media_id" "$histfile"; then
-                    resume_from=$(grep "$media_id" "$histfile" | cut -f2)
-                    send_notification "Resuming from" "5000" "$images_cache_dir/  $title ($media_type)  $media_id.jpg" "$resume_from"
-                else
-                    send_notification "Now Playing" "5000" "$images_cache_dir/  $title ($media_type)  $media_id.jpg" "$title"
-                fi
-                ;;
-            tv)
-                if grep -q "$media_id" "$histfile"; then
-                    if grep -q "$episode_id" "$histfile"; then
-                        [ -z "$resume_from" ] && resume_from=$($sed -nE "s@.*\t([0-9:]*)\t$media_id\ttv\t$season_id.*@\1@p" "$histfile")
-                        send_notification "$season_title" "5000" "$images_cache_dir/  $title ($media_type)  $media_id.jpg" "$episode_title"
-                    fi
-                else
-                    send_notification "$season_title" "5000" "$images_cache_dir/  $title ($media_type)  $media_id.jpg" "$episode_title"
-                fi
-                ;;
-            *) send_notification "This media type is not supported" ;;
-
-        esac
-    }
-
-    save_history() {
-        [ -z "$image_link" ] && image_link="$(grep "$media_id" "$tmp_dir/image_links" | cut -f1)"
-        case $media_type in
-            movie)
-                if [ "$progress" -gt "90" ]; then
-                    $sed -i "/$media_id/d" "$histfile"
-                    send_notification "Deleted from history" "5000" "" "$title"
-                else
-                    if grep -q -- "$media_id" "$histfile" 2>/dev/null; then
-                        $sed -i "s|^.*\t$media_id\t.*$|$title\t$position\t$media_id\t$media_type\t$image_link\t$api_media_id|" "$histfile"
-                        send_notification "Saved to history" "5000" "" "$title"
-                    else
-                        printf "%s\t%s\t%s\t%s\t%s\t%s\n" "$title" "$position" "$media_id" "$media_type" "$image_link" "$api_media_id" >>"$histfile"
-                        send_notification "Saved to history" "5000" "$images_cache_dir/  $title ($media_type)  $media_id.jpg" "$title"
-                    fi
-                fi
-                ;;
-            tv)
-                if [ "$progress" -gt "90" ]; then
-                    next_episode_exists
-                    if [ -n "$next_episode" ]; then
-                        position="00:00:00"
-                        episode_title=$(printf "%s" "$next_episode" | cut -f1)
-                        data_id=$(printf "%s" "$next_episode" | cut -f2)
-                        episode_id=$(curl -s "https://${base}/ajax/v2/episode/servers/${data_id}" | $sed ':a;N;$!ba;s/\n//g;s/class="nav-item"/\n/g' |
-                            $sed -nE "s@.*data-id=\"([0-9]*)\".*title=\"([^\"]*)\".*@\1\t\2@p" | grep "$provider" | cut -f1)
-                        send_notification "Updated to next episode" "5000" "" "$episode_title"
-                    else
-                        $sed -i "/$media_id/d" "$histfile"
-                        send_notification "Completed" "5000" "" "$title"
-                        return
-                    fi
-                else
-                    send_notification "Saved to history" "5000" "$images_cache_dir/  $title ($media_type)  $media_id.jpg" "$title"
-                fi
-
-                # If entry exists in hist file then update it, otherwise append new line
-                if grep -q -- "$media_id" "$histfile" 2>/dev/null; then
-                    $sed -i "s|^.*\t$media_id\t.*$|$title\t$position\t$media_id\t$media_type\t$season_id\t$episode_id\t$season_title\t$episode_title\t$data_id\t$image_link\t$api_media_id|" "$histfile"
-                else
-                    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$title" "$position" "$media_id" "$media_type" \
-                        "$season_id" "$episode_id" "$season_title" "$episode_title" "$data_id" "$image_link" "$api_media_id" >>"$histfile"
-                fi
-                ;;
-            *) notify-send "Error" "Unknown media type" ;;
-        esac
-    }
-    play_from_history() {
-        [ ! -f "$histfile" ] && send_notification "No history file found" "5000" "" && exit 1
-        [ "$watched_history" = 1 ] && exit 0
-        watched_history=1
-
-        if [ "$image_preview" = "true" ]; then
-            test -d "$images_cache_dir" || mkdir -p "$images_cache_dir"
-            if [ "$use_external_menu" = "true" ]; then
-                mkdir -p "$tmp_dir/applications/"
-                [ ! -L "$applications" ] && ln -sf "$tmp_dir/applications/" "$applications"
-            fi
-            history_response=$(
-                awk -F'\t' '
-                {
-                    title = $1
-                    id    = $3
-                    type  = $4
-                    cover_url = (type == "tv") ? $10 : $5
-                    print cover_url "\t" id "\t" type "\t" title
-                }
-                ' "$histfile"
-            )
-
-            maybe_download_thumbnails "$history_response"
-            select_desktop_entry ""
-            line=$(grep -m1 -F "$media_id" "$histfile")
-            if [ "$media_type" = "tv" ]; then
-                season_id=$(printf "%s" "$line" | cut -f5)
-                episode_id=$(printf "%s" "$line" | cut -f6)
-                season_title=$(printf "%s" "$line" | cut -f7)
-                episode_title=$(printf "%s" "$line" | cut -f8)
-                data_id=$(printf "%s" "$line" | cut -f9)
-                image_link=$(printf "%s" "$line" | cut -f10)
-                api_media_id=$(printf "%s" "$line" | cut -f11)
-            else
-                api_media_id=$(printf "%s" "$line" | cut -f6)
-            fi
+        if [ "$media_type" = tv ]; then
+            history_write "$title" "$position" "$media_id" "$media_type" "$season_id" "$episode_id" \
+                "$season_title" "$episode_title" "$data_id" "$image_link" "$api_media_id"
         else
-            choice=$($sed -n "1h;1!{x;H;};\${g;p;}" "$histfile" | nl -w 1 | nth "Choose an entry: ")
-            [ -z "$choice" ] && exit 1
-            title=$(printf "%s" "$choice" | cut -f1)
-            resume_from=$(printf "%s" "$choice" | cut -f2)
-            media_id=$(printf "%s" "$choice" | cut -f3)
-            media_type=$(printf "%s" "$choice" | cut -f4)
-            if [ "$media_type" = "tv" ]; then
-                season_id=$(printf "%s" "$choice" | cut -f5)
-                episode_id=$(printf "%s" "$choice" | cut -f6)
-                season_title=$(printf "%s" "$choice" | cut -f7)
-                episode_title=$(printf "%s" "$choice" | cut -f8)
-                data_id=$(printf "%s" "$choice" | cut -f9)
-                image_link=$(printf "%s" "$choice" | cut -f10)
-                api_media_id=$(printf "%s" "$choice" | cut -f11)
-            else
-                api_media_id=$(printf "%s" "$choice" | cut -f6)
-            fi
+            history_write "$title" "$position" "$media_id" "$media_type" "$image_link" "$api_media_id"
         fi
-
-        STATE="PLAY" && keep_running="true" && loop
-    }
-
-    ### Discord Rich Presence ###
-    set_activity() {
-        len=${#1}
-        printf "\\001\\000\\000\\000"
-        for i in 0 8 16 24; do
-            len=$((len >> i))
-            #shellcheck disable=SC2059
-            printf "\\$(printf "%03o" "$len")"
-        done
-        printf "%s" "$1"
-    }
-    update_rich_presence() {
-        state=$1
-        payload='{"cmd":"SET_ACTIVITY","args":{"pid":"786","activity":{"state":"'"$state"'","details":"'"$displayed_title"'","assets":{"large_image":"'"$image_link"'","large_text":"'"$title"'","small_image":"'"$small_image"'","small_text":"powered by lobster"}}},"nonce":"'"$(date)"'"}'
-        if [ ! -e "$handshook" ]; then
-            handshake='{"v":1,"client_id":"'$presence_client_id'"}'
-            printf "\\000\\000\\000\\000\\$(printf "%03o" "${#handshake}")\\000\\000\\000%s" "$handshake" >"$presence"
-            sleep 2
-            touch "$handshook"
+    )
+    play_from_history() {
+        if [ ! -s "$histfile" ]; then
+            printf '%s\n' 'No saved history.' >&2
+            exit 1
         fi
-        set_activity "$payload" >"$presence"
+        if [ "$image_preview" = true ]; then
+            response=$(awk -F '\t' '{ cover=($4=="tv" ? $10 : $5); print (cover ? cover : "-") "\t" $3 "\t" $4 "\t" $1 }' "$histfile")
+            maybe_download_thumbnails "$response"
+            select_desktop_entry "" || exit 0
+            choice=$(awk -F '\t' -v id="$media_id" -v type="$media_type" '$3==id && $4==type {print;exit}' "$histfile")
+        else
+            choice=$(awk -F '\t' '{line[NR]=$0} END {for (i=NR; i; --i) print line[i]}' "$histfile" | launcher "Continue watching: " "1,2,7,8") || exit 0
+        fi
+        [ -n "$choice" ] || exit 0
+        title=$(printf '%s' "$choice" | cut -f1)
+        resume_from=$(printf '%s' "$choice" | cut -f2)
+        media_id=$(printf '%s' "$choice" | cut -f3)
+        media_type=$(printf '%s' "$choice" | cut -f4)
+        if [ "$media_type" = tv ]; then
+            season_id=$(printf '%s' "$choice" | cut -f5)
+            episode_id=$(printf '%s' "$choice" | cut -f6)
+            season_title=$(printf '%s' "$choice" | cut -f7)
+            episode_title=$(printf '%s' "$choice" | cut -f8)
+            data_id=$(printf '%s' "$choice" | cut -f9)
+            image_link=$(printf '%s' "$choice" | cut -f10)
+            api_media_id=$(printf '%s' "$choice" | cut -f11)
+        else
+            image_link=$(printf '%s' "$choice" | cut -f5)
+            api_media_id=$(printf '%s' "$choice" | cut -f6)
+        fi
+        keep_running=true
+        STATE=PLAY
+        loop
+        main
     }
 
     ### Video Playback ###
-    update_discord_presence() {
-        total=$(printf "%02d:%02d:%02d" $((total_duration / 3600)) $((total_duration % 3600 / 60)) $((total_duration % 60)))
-
-        [ -z "$image_link" ] && image_link="$(grep "$media_id" "$tmp_dir/image_links" | cut -f1)"
-        sleep 2
-
-        while :; do
-            if command -v nc >/dev/null 2>&1 && [ -S "$lobster_socket" ] 2>/dev/null; then
-                position=$(echo '{ "command": ["get_property", "time-pos"] }' | nc -U "$lobster_socket" 2>/dev/null | head -1)
-                [ -z "$position" ] && break
-                position=$(printf "%s" "$position" | sed -nE "s@.*\"data\":([0-9]*)\..*@\1@p")
-                position=$(printf "%02d:%02d:%02d" $((position / 3600)) $((position % 3600 / 60)) $((position % 60)))
-                update_rich_presence "$(printf "%s / %s" "$position" "$total")" &
-            else
-                # Fallback method if nc or Unix domain sockets are not available
-                sleep 5
-                update_rich_presence "Watching" &
-            fi
-            sleep 0.5
-        done
-
-        rpc_cleanup
-    }
-    save_progress() {
-        position=$(cat "$watchlater_dir/"* 2>/dev/null | grep -A1 "$video_link" | $sed -nE "s@start=([0-9.]*)@\1@p" | cut -d'.' -f1)
-        if [ -n "$position" ]; then
-            progress=$((position * 100 / total_duration))
-            position=$(printf "%02d:%02d:%02d" $((position / 3600)) $((position / 60 % 60)) $((position % 60)))
-            send_notification "Stopped at" "5000" "$images_cache_dir/  $title ($media_type)  $media_id.jpg" "$position"
-        fi
-    }
     play_video() {
         [ "$media_type" = "tv" ] && displayed_title="$title - $season_title - $episode_title" || displayed_title="$title"
+        case $player in mpv_android | iSH) ;; *) dep_ch "$player" ;; esac
+        position=""
+        completed=false
+        if [ "$discord_presence" = true ]; then
+            "$lobster_python" "$script_dir/lobster_runtime.py" presence "$title" "$displayed_title" "$image_link" &
+            presence_pid=$!
+        fi
         case $player in
-            iina | celluloid)
-                if [ -n "$subs_links" ]; then
-                    [ "$player" = "iina" ] && iina --no-stdin --keep-running --mpv-sub-files="$subs_links" --mpv-force-media-title="$displayed_title" "$video_link"
-                    [ "$player" = "celluloid" ] && celluloid --mpv-sub-files="$subs_links" --mpv-force-media-title="$displayed_title" "$video_link" 2>/dev/null
-                else
-                    [ "$player" = "iina" ] && iina --no-stdin --keep-running --mpv-force-media-title="$displayed_title" "$video_link"
-                    [ "$player" = "celluloid" ] && celluloid --mpv-force-media-title="$displayed_title" "$video_link" 2>/dev/null
+            mpv | mpv.exe | iina | iina-cli | celluloid)
+                case $player in
+                    iina | iina-cli)
+                        set -- "$player" --no-stdin
+                        flag=--mpv-
+                        ;;
+                    celluloid)
+                        set -- "$player"
+                        flag=--mpv-
+                        ;;
+                    *)
+                        set -- "$player"
+                        flag=--
+                        ;;
+                esac
+                set -- "$@" "${flag}force-media-title=$displayed_title"
+                [ -n "$resume_from" ] || [ -n "$continue_choice" ] || check_history
+                [ -z "$resume_from" ] || set -- "$@" "${flag}start=$resume_from"
+                [ -z "$referer" ] || set -- "$@" "${flag}referrer=$referer"
+                while IFS= read -r sub; do
+                    [ -z "$sub" ] || set -- "$@" "${flag}sub-file=$sub"
+                done <<EOF
+$subtitle_urls
+EOF
+                if [ "$history" = true ]; then
+                    progress_hook="$script_dir/lobster-progress.lua"
+                    LOBSTER_PROGRESS_FILE="$tmp_dir/progress"
+                    if command -v cygpath >/dev/null 2>&1; then
+                        progress_hook=$(cygpath -am "$progress_hook")
+                        LOBSTER_PROGRESS_FILE=$(cygpath -am "$LOBSTER_PROGRESS_FILE")
+                    fi
+                    export LOBSTER_PROGRESS_FILE
+                    rm -f "$tmp_dir/progress"
+                    set -- "$@" "${flag}script=$progress_hook"
+                fi
+                "$@" "$video_link" || return 1
+                if [ -s "$tmp_dir/progress" ]; then
+                    read -r seconds total_duration reason <"$tmp_dir/progress"
+                    if [ "$reason" = eof ] || { [ "$total_duration" -gt 0 ] && [ "$((seconds * 100 / total_duration))" -gt 90 ]; }; then
+                        completed=true
+                    fi
+                    if [ "$completed" = true ] || [ "$seconds" -gt 0 ]; then
+                        position=$(printf "%02d:%02d:%02d" "$((seconds / 3600))" "$((seconds / 60 % 60))" "$((seconds % 60))")
+                    fi
                 fi
                 ;;
             vlc)
-                vlc_subs_links=$(printf "%s" "$subs_links" | sed 's/https\\:/https:/g; s/:\([^\/]\)/#\1/g')
-                vlc "$video_link" --meta-title "$displayed_title" --input-slave="$vlc_subs_links"
-                ;;
-            mpv | mpv.exe)
-                [ -z "$continue_choice" ] && check_history
-                player_cmd="$player"
-                [ -n "$resume_from" ] && player_cmd="$player_cmd --start='$resume_from'"
-                [ -n "$subs_links" ] && player_cmd="$player_cmd $subs_arg='$subs_links'"
-                # Escape ' symbols in titles to prevent unterminated string error
-                escaped_title=$(printf "%s" "$displayed_title" | "$sed" "s/'/'\\\\''/g")
-                player_cmd="$player_cmd --force-media-title='$escaped_title' '$video_link'"
-                case "$(uname -s)" in
-                    MINGW* | *Msys) player_cmd="$player_cmd --write-filename-in-watch-later-config --save-position-on-quit --quiet" ;;
-                    *) player_cmd="$player_cmd --watch-later-directory='$watchlater_dir' --write-filename-in-watch-later-config --save-position-on-quit --quiet" ;;
-                esac
-
-                # Check if the system supports Unix domain sockets
-                if command -v nc >/dev/null 2>&1 && [ -S "$lobster_socket" ] 2>/dev/null; then
-                    player_cmd="$player_cmd --input-ipc-server='$lobster_socket'"
-                fi
-
-                # Use eval to properly handle spaces in the command
-                eval "$player_cmd" >&3 &
-
-                if [ -z "$quality" ]; then
-                    link=$(printf "%s" "$video_link" | $sed "s/\/playlist.m3u8/\/1080\/index.m3u8/g")
-                else
-                    link=$video_link
-                fi
-
-                content=$(curl -s "$link")
-                durations=$(printf "%s" "$content" | grep -oE 'EXTINF:[0-9.]+,' | cut -d':' -f2 | tr -d ',')
-                total_duration=$(printf "%s" "$durations" | xargs echo | awk '{for(i=1;i<=NF;i++)sum+=$i} END {print sum}' | cut -d'.' -f1)
-
-                [ "$discord_presence" = "true" ] && update_discord_presence
-                wait
-                save_progress
+                set -- vlc --meta-title "$displayed_title"
+                [ -z "$referer" ] || set -- "$@" "--http-referrer=$referer"
+                while IFS= read -r sub; do
+                    [ -z "$sub" ] || set -- "$@" "--sub-file=$sub"
+                done <<EOF
+$subtitle_urls
+EOF
+                "$@" "$video_link"
                 ;;
             mpv_android) nohup am start --user 0 -a android.intent.action.VIEW -d "$video_link" -n is.xyz.mpv/.MPVActivity -e "title" "$displayed_title" >/dev/null 2>&1 & ;;
             iSH)
-                # Check if $subs_links is not empty
-                if [ -n "$subs_links" ]; then
-                    first_sub=$(printf "%s" "$subs_links" | sed 's/https\\:/https:/g; s/:\([^\/]\)/#\1/g')
-                else
-                    first_sub=""
-                fi
-                printf "\e]8;;vlc-x-callback://x-callback-url/stream?url=%s&sub=%s\a~ Tap to open VLC ~\e]8;;\a\n" "$video_link" "$first_sub"
+                first_sub=$(printf '%s' "$subtitle_urls" | head -n 1)
+                printf '\033]8;;vlc-x-callback://x-callback-url/stream?url=%s&sub=%s\007~ Tap to open VLC ~\033]8;;\007\n' "$video_link" "$first_sub"
                 sleep 5
                 ;;
             *yncpla*) nohup "syncplay" "$video_link" -- --force-media-title="${displayed_title}" >/dev/null 2>&1 & ;;
-            *) $player "$video_link" ;;
+            *) "$player" "$video_link" ;;
         esac
     }
 
     ### Misc ###
     update_script() {
-        which_lobster="$(command -v lobster)"
-        [ -z "$which_lobster" ] && send_notification "Can't find lobster in PATH"
-        [ -z "$which_lobster" ] && exit 1
-        update=$(curl -s "https://raw.githubusercontent.com/justchokingaround/lobster/main/lobster.sh" || exit 1)
-        update="$(printf '%s\n' "$update" | diff -u "$which_lobster" -)"
-        if [ -z "$update" ]; then
-            send_notification "Script is up to date :)"
+        if [ -n "$LOBSTER_WINDOWS_UPDATE" ]; then
+            updater=$(cygpath -w "$LOBSTER_WINDOWS_UPDATE") || exit 1
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$updater"
         else
-            if printf '%s\n' "$update" | patch "$which_lobster" -; then
-                send_notification "Script has been updated!"
-            else
-                send_notification "Can't update for some reason!"
-            fi
+            sh "$script_dir/update.sh"
         fi
-        exit 0
+        exit "$?"
     }
-    # download_video [url] [title] [download_dir] [json_data] [thumbnail_file (only when image_preview is enabled)]
     download_video() {
-        title="$(printf "%s" "$2" | tr -d ':/')"
-        dir="${3}/${title}"
-        # ik this is dumb idc
-        language=$(printf "%s" "$4" | sed -nE "s@.*\"file\":\"[^\"]*\".*\"label\":\"(.$subs_language)[,\"\ ].*@\1@p")
-        num_subs="$(printf "%s" "$subs_links" | sed 's/:\([^\/]\)/\n\\1/g' | wc -l)"
-        ffmpeg_subs_links=$(printf "%s" "$subs_links" | sed 's/:\([^\/]\)/\nh/g; s/\\:/:/g' | while read -r sub_link; do
-            printf " -i %s" "$sub_link"
-        done)
-
-        sub_ops=""
-        ffmpeg_meta=""
-        ffmpeg_maps=""
-
-        if [ "$no_subs" = "true" ]; then
-            # no subtitles
-            sub_ops=""
-        else
-            sub_ops="$ffmpeg_subs_links -map 0:v -map 0:a"
-            if [ "$num_subs" -eq 0 ]; then
-                sub_ops=" -i $subs_links -map 0:v -map 0:a -map 1"
-                ffmpeg_meta="-metadata:s:s:0 language=$language"
-            else
-                for i in $(seq 1 "$num_subs"); do
-                    ffmpeg_maps="$ffmpeg_maps -map $i"
-                    ffmpeg_meta="$ffmpeg_meta -metadata:s:s:$((i - 1)) language=$(printf "%s_%s" "$language" "$i")"
-                done
-            fi
-            sub_ops="$sub_ops $ffmpeg_maps -c:v copy -c:a copy -c:s srt $ffmpeg_meta"
+        filename=$(printf '%s' "$2" | tr '/\\:*?"<>|' '_' | tr -d '\r\n')
+        [ -n "$filename" ] || filename=video
+        mkdir -p "$download_dir" || return 1
+        destination="$download_dir/$filename.mkv"
+        if [ -e "$destination" ]; then
+            printf 'File exists: %s\n' "$destination" >&2
+            return 1
         fi
-
-        # shellcheck disable=SC2086
-        ffmpeg -loglevel error -stats -i "$1" $sub_ops -c copy "$dir.mkv"
+        # Publish the completed file only after FFmpeg has closed it.
+        partial_dir=$(mktemp -d "$download_dir/.lobster.XXXXXXXX") || return 1
+        video_input=$1
+        set -- ffmpeg -nostdin -v error -stats
+        [ -z "$referer" ] || set -- "$@" -referer "$referer"
+        set -- "$@" -i "$video_input"
+        count=0
+        while IFS= read -r sub; do
+            [ -z "$sub" ] && continue
+            set -- "$@" -i "$sub"
+            count=$((count + 1))
+        done <<EOF
+$subtitle_urls
+EOF
+        set -- "$@" -map '0:v?' -map '0:a?'
+        i=1
+        while [ "$i" -le "$count" ]; do
+            set -- "$@" -map "$i:s:0"
+            i=$((i + 1))
+        done
+        if "$@" -c copy -c:s srt -f matroska "$partial_dir/video.mkv" &&
+            mv -n "$partial_dir/video.mkv" "$destination" && [ ! -e "$partial_dir/video.mkv" ]; then
+            result=0
+            printf 'Downloaded %s\n' "$destination"
+        else
+            result=1
+        fi
+        rm -f "$partial_dir/video.mkv"
+        rmdir "$partial_dir"
+        partial_dir=''
+        return "$result"
     }
 
-    choose_from_trending_or_recent() {
+    legacy_browse() {
         path=$1
         section=$2
         if [ "$path" = "home" ]; then
-            response=$(curl -s "https://${base}/${path}" | $sed -n "/id=\"${section}\"/,/class=\"block_area block_area_home section-id-02\"/p" | $sed ':a;N;$!ba;s/\n//g;s/class="flw-item"/\n/g' |
+            response=$(curl -qfsSL --connect-timeout 5 --max-time 16 "https://${base}/${path}" | $sed -n "/id=\"${section}\"/,/class=\"block_area block_area_home section-id-02\"/p" | $sed ':a;N;$!ba;s/\n//g;s/class="flw-item"/\n/g' |
                 $sed -nE "s@.*img data-src=\"([^\"]*)\".*<a href=\".*/((tv|movie)/watch-[^\"]*-([0-9]*))\".*title=\"([^\"]*)\".*class=\"fdi-item\">([^<]*)</span>.*@\1\t\4\t\3\t\5 [\6]\t\2@p" | $hxunent)
         else
-            response=$(curl -s "https://${base}/${path}" | $sed ':a;N;$!ba;s/\n//g;s/class="flw-item"/\n/g' |
+            response=$(curl -qfsSL --connect-timeout 5 --max-time 16 "https://${base}/${path}" | $sed ':a;N;$!ba;s/\n//g;s/class="flw-item"/\n/g' |
                 $sed -nE "s@.*img data-src=\"([^\"]*)\".*<a href=\".*/((tv|movie)/watch-[^\"]*-([0-9]*))\".*title=\"([^\"]*)\".*class=\"fdi-item\">([^<]*)</span>.*@\1\t\4\t\3\t\5 [\6]\t\2@p" | $hxunent)
         fi
-        main
+    }
+
+    choose_from_trending_or_recent() {
+        case "$provider" in
+            vidcloud | upcloud)
+                legacy_browse "$1" "$2"
+                [ -n "$response" ] || {
+                    printf '%s\n' 'Legacy catalog unavailable or empty. Try --provider auto.' >&2
+                    exit 1
+                }
+                ;;
+            *) response=$(source_tool catalog "$provider" "$1" "") || exit 1 ;;
+        esac
     }
 
     ### Main ###
     loop() {
         while [ "$keep_running" = "true" ]; do
-            get_embed
-            [ -z "$embed_link" ] && exit 1
-            extract_from_embed
-            [ -z "$video_link" ] && exit 1
-            if [ "$download" = "true" ]; then
-                if [ "$media_type" = "movie" ]; then
-                    if [ "$image_preview" = "true" ]; then
-                        download_video "$video_link" "$title" "$download_dir" "$json_data" "$images_cache_dir/  $title ($media_type)  $media_id.jpg" &
-                        send_notification "Finished downloading" "5000" "$images_cache_dir/  $title ($media_type)  $media_id.jpg" "$title"
-                    else
-                        download_video "$video_link" "$title" "$download_dir" "$json_data" &
-                        send_notification "Finished downloading" "5000" "" "$title"
-                    fi
-                else
-                    if [ "$image_preview" = "true" ]; then
-                        download_video "$video_link" "$title - $season_title - $episode_title" "$download_dir" "$json_data" "$images_cache_dir/  $title - $season_title - $episode_title ($media_type)  $media_id.jpg" &
-                        send_notification "Finished downloading" "5000" "$images_cache_dir/  $title - $season_title - $episode_title ($media_type)  $media_id.jpg" "$title - $season_title - $episode_title"
-                    else
-                        download_video "$video_link" "$title - $season_title - $episode_title" "$download_dir" "$json_data" &
-                        send_notification "Finished downloading" "5000" "" "$title - $season_title - $episode_title"
-                    fi
-                fi
-                exit
+            resolve_media
+            if [ "$download" = true ]; then
+                name=$title
+                [ "$media_type" != tv ] || name="$title - $season_title - $episode_title"
+                download_video "$video_link" "$name"
+                exit "$?"
             fi
-            if [ "$discord_presence" = "true" ]; then
-                [ -p "$presence" ] || mkfifo "$presence"
-                rm -f "$handshook" >/dev/null
-                tail -f "$presence" | nc -U "$discord_ipc" >"$ipclog" &
-                update_rich_presence "00:00:00" &
+            play_video || exit 1
+            if [ -n "$presence_pid" ]; then
+                kill "$presence_pid" 2>/dev/null
+                wait "$presence_pid" 2>/dev/null
+                presence_pid=""
             fi
-            play_video
             next_episode=""
             if [ -n "$position" ] && [ "$history" = "true" ]; then
                 save_history
@@ -1012,7 +794,7 @@ EOF
                     if [ -n "$next_episode" ]; then
                         episode_title=$(printf "%s" "$next_episode" | cut -f1)
                         data_id=$(printf "%s" "$next_episode" | cut -f2)
-                        episode_id=$(curl -s "https://${base}/ajax/v2/episode/servers/${data_id}" | $sed ':a;N;$!ba;s/\n//g;s/class="nav-item"/\n/g' | $sed -nE "s@.*data-id=\"([0-9]*)\".*title=\"([^\"]*)\".*@\1\t\2@p" | grep "$provider" | cut -f1)
+                        episode_id=$data_id
                         send_notification "Watching the next episode" "5000" "" "$episode_title"
                     else
                         send_notification "No more episodes" "5000" "" "$title"
@@ -1034,9 +816,12 @@ EOF
                     title=""
                     data_id=""
                     resume_from=""
-                    main
+                    continue_choice=""
+                    STATE=SEARCH
+                    keep_running=false
+                    return
                     ;;
-                *) keep_running="false" && exit ;;
+                *) exit 0 ;;
             esac
         done
     }
@@ -1057,118 +842,87 @@ EOF
 
     configuration
 
-    # Edge case for Windows and Android, just exits with dep_ch's error message if it can't find mpv.exe or not on Android either
-    if [ "$player" = "mpv" ] && ! command -v mpv >/dev/null; then
-        if command -v mpv.exe >/dev/null; then
-            player="mpv.exe"
-        elif uname -a | grep -q "ndroid" 2>/dev/null; then
-            player="mpv_android"
-        elif uname -a | grep -q "ish" 2>/dev/null; then
-            player="iSH"
-        else
-            dep_ch mpv.exe
-        fi
-    fi
-
-    [ "$debug" = "true" ] && set -x
     query=""
     # Command line arguments parsing
     while [ $# -gt 0 ]; do
         case "$1" in
             --)
                 shift
-                query="$*"
+                query="$query${query:+ }$*"
                 break
                 ;;
-            # TODO: don't immediately exit if --continue is passed, since this ignores other arguments as soon as -c or --continue is found
-            -c | --continue) play_from_history && exit ;;
+            -c | --continue)
+                from_history=true
+                shift
+                ;;
+            --clear-history | --delete-history)
+                clear_history=true
+                shift
+                ;;
+            -e | --edit)
+                mkdir -p "$(dirname "$config_file")" && touch "$config_file" || exit 1
+                "${lobster_editor:-vi}" "$config_file"
+                exit "$?"
+                ;;
             --discord | --discord-presence | --rpc | --presence) discord_presence="true" && shift ;;
             -d | --download)
                 download="true"
-                if [ -n "$download_dir" ]; then
+                shift
+                case $1 in '' | -*) ;; *)
+                    download_dir=$1
                     shift
-                else
-                    download_dir="$2"
-                    if [ -z "$download_dir" ]; then
-                        download_dir="$PWD"
-                        shift
-                    else
-                        if [ "${download_dir#-}" != "$download_dir" ]; then
-                            download_dir="$PWD"
-                            shift
-                        else
-                            shift 2
-                        fi
-                    fi
-                fi
+                    ;;
+                esac
                 ;;
             -h | --help) usage && exit 0 ;;
             -i | --image-preview) image_preview="true" && shift ;;
             -j | --json) json_output="true" && shift ;;
             -l | --language)
-                subs_language="$2"
-                if [ -z "$subs_language" ]; then
-                    subs_language="english"
+                shift
+                case $1 in '' | -*) subs_language=english ;; *)
+                    subs_language=$1
                     shift
-                else
-                    if [ "${subs_language#-}" != "$subs_language" ]; then
-                        subs_language="english"
-                        shift
-                    else
-                        subs_language="$(echo "$subs_language" | cut -c2-)"
-                        shift 2
-                    fi
-                fi
+                    ;;
+                esac
                 ;;
             --rofi | --external-menu) use_external_menu="true" && shift ;;
             -p | --provider)
-                provider="$2"
-                if [ -z "$provider" ]; then
-                    provider="Vidcloud"
+                shift
+                case $1 in '' | -*) provider=auto ;; *)
+                    provider=$1
                     shift
-                else
-                    if [ "${provider#-}" != "$provider" ]; then
-                        provider="Vidcloud"
-                        shift
-                    else
-                        shift 2
-                    fi
-                fi
+                    ;;
+                esac
                 ;;
             -q | --quality)
-                quality="$2"
-                if [ -z "$quality" ]; then
-                    quality="1080"
+                shift
+                case $1 in '' | -*) quality=1080 ;; *)
+                    quality=$1
                     shift
-                else
-                    if [ "${quality#-}" != "$quality" ]; then
-                        quality="1080"
-                        shift
-                    else
-                        shift 2
-                    fi
-                fi
+                    ;;
+                esac
+                case $quality in '' | *[!0-9]* | 0)
+                    printf 'Expected a positive video height.\n' >&2
+                    exit 2
+                    ;;
+                *) : ;; esac
                 ;;
             -r | --recent)
-                recent="$2"
-                if [ -z "$recent" ]; then
-                    recent="movie"
+                shift
+                case $1 in '' | -*) recent=movie ;; *)
+                    recent=$1
                     shift
-                else
-                    if [ "${recent#-}" != "$recent" ]; then
-                        recent="movie"
-                        shift
-                    else
-                        shift 2
-                    fi
-                fi
+                    ;;
+                esac
                 ;;
             -s | --syncplay) player="syncplay" && shift ;;
             -t | --trending) trending="1" && shift ;;
             -u | -U | --update) update_script ;;
-            -v | -V | --version) send_notification "Lobster Version: $LOBSTER_VERSION" && exit 0 ;;
+            -v | -V | --version)
+                printf 'Lobster Version: %s\n' "$LOBSTER_VERSION"
+                exit 0
+                ;;
             -x | --debug)
-                set -x
                 debug="true"
                 shift
                 ;;
@@ -1177,28 +931,67 @@ EOF
                 ;;
             *)
                 if [ "${1#-}" != "$1" ]; then
-                    query="$query $1"
+                    printf 'Unknown option: %s\n' "$1" >&2
+                    exit 2
                 else
-                    query="$query $1"
+                    query="$query${query:+ }$1"
                 fi
                 shift
                 ;;
         esac
     done
-    query="$(printf "%s" "$query" | tr ' ' '-' | $sed "s/^-//g")"
-    if [ "$image_preview" = "true" ]; then
-        test -d "$images_cache_dir" || mkdir -p "$images_cache_dir"
-        if [ "$use_external_menu" = "true" ]; then
-            mkdir -p "$tmp_dir/applications/"
-            [ ! -L "$applications" ] && ln -sf "$tmp_dir/applications/" "$applications"
+    if [ "$debug" = true ]; then
+        lobster_logfile=$(mktemp "${TMPDIR:-/tmp}/lobster-debug.XXXXXXXX") || exit 1
+        printf 'Debug log: %s\n' "$lobster_logfile" >&2
+        exec 2>"$lobster_logfile"
+        set -x
+    fi
+    lobster_python=""
+    for interpreter in "${LOBSTER_PYTHON:-}" python3 python; do
+        [ -n "$interpreter" ] || continue
+        if "$interpreter" -c 'import sys; sys.exit(sys.version_info < (3, 8))' >/dev/null 2>&1; then
+            lobster_python=$interpreter
+            break
+        fi
+    done
+    if [ -z "$lobster_python" ]; then
+        printf '%s\n' 'Lobster requires Python 3.8 or newer.' >&2
+        exit 1
+    fi
+    if [ "$clear_history" = true ]; then
+        "$lobster_python" "$script_dir/lobster_runtime.py" history "$histfile" '' all
+        exit "$?"
+    fi
+    dep_ch awk grep "$sed" curl
+    if [ "$use_external_menu" = true ]; then dep_ch rofi; else dep_ch fzf; fi
+    if [ "$json_output" != true ]; then
+        if [ "$download" = true ]; then
+            dep_ch ffmpeg
+        else
+            if [ "$player" = mpv ] && ! command -v mpv >/dev/null; then
+                case "$(uname -a)" in
+                    *ndroid*) player=mpv_android ;;
+                    *iSH* | *ish*) player=iSH ;;
+                    *) if command -v mpv.exe >/dev/null; then player=mpv.exe; fi ;;
+                esac
+            fi
         fi
     fi
-    [ -z "$provider" ] && provider="Vidcloud"
+    provider=$(printf '%s' "$provider" | tr '[:upper:]' '[:lower:]')
+    if [ "$from_history" = true ]; then
+        play_from_history
+        exit "$?"
+    fi
+    case $recent in "" | tv | movie) ;; movies) recent=movie ;; *)
+        printf 'Unknown recent category: %s\n' "$recent" >&2
+        exit 2
+        ;;
+    esac
+    [ -z "$provider" ] && provider="auto"
     [ "$trending" = "1" ] && choose_from_trending_or_recent "home" "trending-movies"
     [ "$recent" = "movie" ] && choose_from_trending_or_recent "movie" ""
     [ "$recent" = "tv" ] && choose_from_trending_or_recent "tv-show" ""
 
     main
 
-} 2>&1 | tee "$lobster_logfile" >&3 2>&4
-exec 1>&3 2>&4
+}

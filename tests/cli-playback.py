@@ -1,0 +1,173 @@
+"""Exercise the installed CLI with real mpv and FFmpeg against a local Archive fixture."""
+
+import functools
+import json
+import os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import tempfile
+import threading
+from urllib.parse import parse_qs, unquote, urlsplit
+
+
+class Archive(BaseHTTPRequestHandler):
+    def __init__(self, *args, clip, **kwargs):
+        self.clip = clip
+        super().__init__(*args, **kwargs)
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        url = urlsplit(self.path)
+        path = unquote(url.path)
+        mime = "application/json"
+        if path == "/advancedsearch.php":
+            query = parse_qs(url.query)["q"][0]
+            key = next((k for k in ("series", "broken", "missing") if f'"{k}"' in query), "movie")
+            docs = [] if key == "missing" else [{
+                "title": "Test " + key, "identifier": key,
+                "collection": ["classic_tv" if key == "series" else "feature_films"], "year": "1960",
+            }]
+            body = json.dumps({"response": {"docs": docs}}).encode()
+        elif path.startswith("/metadata/"):
+            names = ["S01E01.mp4", "S01E02.mp4"] if path.endswith("/series") else ["Test & film.mp4"]
+            files = [{"name": name, "height": "64", "length": "8"} for name in names]
+            files.append({"name": "Test & film.en.srt", "language": "en"})
+            body = json.dumps({"files": files}).encode()
+        elif path.startswith("/download/") and "/broken/" not in path:
+            if path.endswith(".mp4"):
+                mime, body = "video/mp4", self.clip
+            else:
+                mime, body = "application/x-subrip", b"1\n00:00:00,000 --> 00:00:04,000\nHello Lobster\n"
+        else:
+            self.send_error(404)
+            return
+        size = len(body)
+        requested = self.headers.get("Range", "")
+        if requested.startswith("bytes="):
+            first, _, end = requested[6:].partition("-")
+            start = int(first or 0)
+            stop = min(int(end) + 1, size) if end else size
+            if start >= stop:
+                self.send_error(416)
+                return
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{stop - 1}/{size}")
+            body = body[start:stop]
+        else:
+            self.send_response(200)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def executable(path, script):
+    path.write_text("#!/bin/sh\n" + script)
+    path.chmod(0o755)
+
+
+def exercise(tmp, server):
+    repo = Path(__file__).resolve().parents[1]
+    source = tmp / "source"
+    shutil.copytree(repo, source, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+    adapter = source / "lobster_sources.py"
+    original = 'ARCHIVE = "https://archive.org"'
+    code = adapter.read_text()
+    assert code.count(original) == 1
+    base = f"http://127.0.0.1:{server.server_port}"
+    adapter.write_text(code.replace(original, f'ARCHIVE = "{base}"'))
+
+    prefix, tools = tmp / "install prefix", tmp / "tools"
+    tools.mkdir()
+    # Choose the first catalog row or episode, then exit the post-play menu.
+    executable(tools / "fzf", """awk 'NR==1 {first=$0} $0=="Exit" {choice=$0} END {print choice ? choice : first}'\n""")
+    real_mpv = shutil.which("mpv")
+    assert real_mpv, "mpv must be on PATH"
+    driver = tmp / "quit.lua"
+    driver.write_text("""
+if os.getenv("TEST_QUIT_EARLY") == "1" then
+    mp.add_periodic_timer(0.1, function()
+        if (mp.get_property_number("time-pos") or 0) >= 2.5 then mp.commandv("quit", 0) end
+    end)
+end
+""")
+    executable(tools / "mpv", 'printf "%s\\n" "$@" >"$TEST_MPV_ARGS"\n'
+               f'exec {shlex.quote(real_mpv)} --no-config --vo=null --ao=null --no-terminal '
+               f'--speed="${{TEST_SPEED:-1}}" --script={shlex.quote(str(driver))} "$@"\n')
+    config = tmp / "config/lobster"
+    config.mkdir(parents=True)
+    (config / "lobster_config.sh").write_text("history=true\nprovider=archive\n")
+    env = dict(os.environ, LOBSTER_PREFIX=str(prefix), XDG_CONFIG_HOME=str(config.parent),
+               XDG_DATA_HOME=str(tmp / "data"), TMPDIR=str(tmp), TEST_MPV_ARGS=str(tmp / "mpv-args"),
+               PATH=os.pathsep.join((str(tools), str(prefix / "bin"), os.environ["PATH"])))
+    subprocess.run(["sh", str(source / "install.sh"), "--skip-deps"], env=env, check=True, timeout=15)
+
+    def lobster(*args, fails=False, **variables):
+        proc = subprocess.run(["lobster", *map(str, args)], env=dict(env, **variables),
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=25)
+        assert (proc.returncode != 0) == fails, (args, proc.returncode, proc.stdout, proc.stderr)
+        return proc.stdout
+
+    movie = json.loads(lobster("--json", "movie"))
+    assert movie["sources"][0]["file"] == base + "/download/movie/Test%20%26%20film.mp4"
+    assert movie["tracks"][0]["label"] == "english"
+    tv = json.loads(lobster("--json", "series"))
+    assert tv["sources"][0]["file"] == base + "/download/series/S01E01.mp4"
+    lobster("--json", "missing", fails=True)
+
+    for disable_subs in (False, True):
+        folder = tmp / ("without subtitles" if disable_subs else "with subtitles")
+        args = ["--no-subs"] if disable_subs else []
+        lobster("--download", folder, *args, "movie")
+        output, = folder.glob("*.mkv")
+        probe = subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type",
+                                         "-of", "json", str(output)], timeout=10)
+        tracks = [stream["codec_type"] for stream in json.loads(probe)["streams"]]
+        assert {"video", "audio"}.issubset(tracks) and ("subtitle" in tracks) == (not disable_subs), tracks
+        lobster("--download", folder, "movie", fails=True)
+    broken = tmp / "failed download"
+    lobster("--download", broken, "broken", fails=True)
+    assert not list(broken.glob("*"))
+
+    histfile = tmp / "data/lobster/lobster_history.txt"
+    lobster("movie", TEST_QUIT_EARLY="1")
+    fields = histfile.read_text().strip().split("\t")
+    assert fields[2:4] == ["ia-movie", "movie"] and fields[1] in ("00:00:01", "00:00:02", "00:00:03"), fields
+    lobster("--continue", TEST_SPEED="4")
+    assert "--start=" + fields[1] in (tmp / "mpv-args").read_text().splitlines()
+    assert not histfile.read_text().strip()
+    # Finishing a series episode should populate the next episode in history.
+    lobster("series", TEST_SPEED="4")
+    assert "s1e2" in histfile.read_text().split("\t")
+    lobster("--clear-history")
+    assert not histfile.exists()
+    subprocess.run(["lobster-uninstall"], env=env, check=True, timeout=10)
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix="lobster-cli-") as temp:
+        tmp = Path(temp)
+        clip = tmp / "sample.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=blue:s=64x64:r=10",
+                        "-f", "lavfi", "-i", "sine=frequency=220", "-t", "8", "-c:v", "mpeg4", "-c:a", "aac",
+                        "-movflags", "+faststart", str(clip)], check=True, timeout=15)
+        handler = functools.partial(Archive, clip=clip.read_bytes())
+        with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                exercise(tmp, server)
+            finally:
+                server.shutdown()
+                thread.join()
+    print("Playback, downloads, subtitles and resume passed")
+
+
+if __name__ == "__main__":
+    main()

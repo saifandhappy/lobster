@@ -1,0 +1,46 @@
+name: Platform tests
+on:
+  push:
+    branches: [main, lobster-platform-tests]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unix:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Exercise install, update, and uninstall
+        run: sh tests/unix-lifecycle.sh
+      - name: Install Linux playback tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mpv ffmpeg fzf
+      - name: Install macOS playback tools
+        if: runner.os == 'macOS'
+        run: brew install mpv ffmpeg fzf gnu-sed
+      - name: Exercise the installed player and downloader
+        run: python3 tests/cli-playback.py
+      - name: Run provider regressions
+        run: python3 -m unittest discover -s tests -p 'test*.py'
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Exercise Windows PowerShell install, update, and uninstall
+        shell: powershell
+        run: .\tests\windows-lifecycle.ps1
+      - name: Run provider regressions
+        run: python -m unittest discover -s tests -p "test*.py"
