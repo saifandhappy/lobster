@@ -3,11 +3,20 @@
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import struct
 import sys
 import tempfile
 import time
+
+
+def download_name(title):
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", title).strip().rstrip(". ")
+    if re.match(r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)", name, re.I):
+        name = "_" + name
+    # Leave space for the extension on filesystems with 255-byte components.
+    return name.encode("utf-8")[:248].decode("utf-8", "ignore").rstrip(". ") or "video"
 
 
 def save_history(filename, media_id, media_type, previous_id, fields):
@@ -79,7 +88,10 @@ def publish_presence(title, details, cover):
 
 if __name__ == "__main__":
     try:
-        if sys.argv[1] == "history":
+        if sys.argv[1] == "filename":
+            sys.stdout.reconfigure(encoding="utf-8", newline="\n")
+            print(download_name(sys.argv[2]))
+        elif sys.argv[1] == "history":
             save_history(*sys.argv[2:5], sys.argv[5] if len(sys.argv) > 5 else "", sys.argv[6:])
         elif sys.argv[1] == "presence":
             publish_presence(*sys.argv[2:5])

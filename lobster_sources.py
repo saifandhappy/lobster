@@ -114,7 +114,7 @@ def cinemeta_search(mode, kind, query, label):
         if re.fullmatch(r"tt[0-9]+", identifier):
             title = clean(meta.get("name"))
             year = clean(meta.get("releaseInfo"))
-            rows.append((web_url(meta.get("poster")), identifier, kind,
+            rows.append((web_url(meta.get("poster")) or "-", identifier, kind,
                          f"{title} [{kind} · {year + ' · ' if year else ''}{label}]", identifier))
     return rows
 

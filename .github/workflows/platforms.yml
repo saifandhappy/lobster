@@ -17,15 +17,17 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Exercise install, update, and uninstall
         run: sh tests/unix-lifecycle.sh
-      - name: Install Linux playback tools
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mpv ffmpeg fzf
-      - name: Install macOS playback tools
-        if: runner.os == 'macOS'
-        run: brew install mpv ffmpeg fzf gnu-sed
+      - name: Install the application and playback dependencies
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          export LOBSTER_PREFIX="$RUNNER_TEMP/lobster"
+          sh install.sh
+          "$LOBSTER_PREFIX/bin/lobster" --version
+          "$LOBSTER_PREFIX/bin/lobster-uninstall"
       - name: Exercise the installed player and downloader
         run: python3 tests/cli-playback.py
       - name: Run provider regressions
@@ -35,8 +37,8 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
       - name: Exercise Windows PowerShell install, update, and uninstall

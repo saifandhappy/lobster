@@ -197,7 +197,7 @@ configuration() {
             "$nl"*) picked=${picked#"$nl"} ;;
             *) : ;; # Non-interactive fzf filters return just the selected row.
         esac
-        printf '%s\n' "$picked"
+        printf '%s\n' "${picked%%"$nl"*}"
     }
     launcher() {
         case "$use_external_menu" in
@@ -458,7 +458,7 @@ EOF
         if [ "$use_external_menu" = "true" ]; then
             # Rofi's icon field is separate from the display text. Request the
             # zero-based row index so titles and source IDs can be arbitrary.
-            set -- -dmenu -i -show-icons -format i -p "Choose a title"
+            set -- -dmenu -i -show-icons -format i -p "Choose a title" -kb-mode-next "" -kb-mode-previous "" -kb-custom-1 Shift+Left -kb-custom-2 Shift+Right
             [ -z "$image_config_path" ] || set -- "$@" -theme "$image_config_path"
             index=$(
                 while IFS="$(printf '\t')" read -r _ id type title _; do
@@ -467,7 +467,10 @@ EOF
                 done <<EOF | rofi "$@"
 $response
 EOF
-            ) || exit 0
+            )
+            rc=$?
+            if [ "$rc" -eq "$BACK_CODE" ]; then return "$rc"; fi
+            if [ "$rc" -ne 0 ] && [ "$rc" -ne "$FORWARD_CODE" ]; then exit 0; fi
             case "$index" in '' | *[!0-9]*) exit 0 ;; *) : ;; esac
             choice=$(printf '%s\n' "$response" | sed -n "$((index + 1))p")
             media_id=$(printf '%s' "$choice" | cut -f2)
@@ -659,6 +662,7 @@ EOF
                         ;;
                 esac
                 set -- "$@" "${flag}force-media-title=$displayed_title"
+                [ "$no_subs" != true ] || set -- "$@" "${flag}sid=no"
                 [ -n "$resume_from" ] || [ -n "$continue_choice" ] || check_history
                 [ -z "$resume_from" ] || set -- "$@" "${flag}start=$resume_from"
                 [ -z "$referer" ] || set -- "$@" "${flag}referrer=$referer"
@@ -691,6 +695,7 @@ EOF
                 ;;
             vlc)
                 set -- vlc --meta-title "$displayed_title"
+                [ "$no_subs" != true ] || set -- "$@" --no-spu
                 [ -z "$referer" ] || set -- "$@" "--http-referrer=$referer"
                 while IFS= read -r sub; do
                     [ -z "$sub" ] || set -- "$@" "--sub-file=$sub"
@@ -721,8 +726,7 @@ EOF
         exit "$?"
     }
     download_video() {
-        filename=$(printf '%s' "$2" | tr '/\\:*?"<>|' '_' | tr -d '\r\n')
-        [ -n "$filename" ] || filename=video
+        filename=$("$lobster_python" "$script_dir/lobster_runtime.py" filename "$2") || return 1
         mkdir -p "$download_dir" || return 1
         destination="$download_dir/$filename.mkv"
         if [ -e "$destination" ]; then
