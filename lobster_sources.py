@@ -17,20 +17,24 @@ ARCHIVE = "https://archive.org"
 CINEMETA = "https://v3-cinemeta.strem.io"
 VIDSRC = "https://vidsrc.sh"
 CINERUV = "https://api.cineruv.website"
+MIRURO = "https://miruro.cx"
+MIRURO_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+MIRURO_PROVIDERS = ("sun", "hop", "bee", "bun", "knob")
 MOVIES = "(collection:feature_films OR collection:short_films OR collection:animationandcartoons)"
 TELEVISION = "(collection:classic_tv AND NOT collection:classic_tv_commercials)"
 VIDEO_EXTENSIONS = {".mp4", ".m4v", ".webm", ".mkv", ".avi", ".mpg", ".mpeg", ".ogv", ".mov", ".m2ts"}
 LANGUAGES = {
     "en": "english", "eng": "english", "es": "spanish", "spa": "spanish",
     "fr": "french", "fra": "french", "de": "german", "deu": "german",
-    "it": "italian", "pt": "portuguese", "ja": "japanese", "ar": "arabic",
+    "it": "italian", "pt": "portuguese", "po": "portuguese", "ja": "japanese", "ar": "arabic",
     "fre": "french", "ger": "german", "ita": "italian", "por": "portuguese",
     "pob": "brazilian portuguese", "jpn": "japanese", "ara": "arabic", "hin": "hindi",
     "kor": "korean", "chi": "chinese", "zho": "chinese", "rus": "russian", "ukr": "ukrainian",
     "pol": "polish", "dut": "dutch", "nld": "dutch", "tur": "turkish", "heb": "hebrew",
     "swe": "swedish", "nor": "norwegian", "dan": "danish", "fin": "finnish", "ell": "greek",
-    "ind": "indonesian", "vie": "vietnamese", "tha": "thai", "tam": "tamil", "tel": "telugu",
-    "ben": "bengali", "rum": "romanian", "hun": "hungarian", "cze": "czech", "gre": "greek",
+    "ind": "indonesian", "in": "indonesian", "vie": "vietnamese", "tha": "thai", "tam": "tamil",
+    "tel": "telugu", "ben": "bengali", "rum": "romanian", "hun": "hungarian", "cze": "czech",
+    "gre": "greek", "ma": "malay", "msa": "malay",
 }
 
 
@@ -52,10 +56,22 @@ def web_url(value):
     return ""
 
 
-def fetch(url, options=()):
+def header_options(headers):
+    opts = []
+    for name, value in (headers or {}).items():
+        if not isinstance(name, str) or not isinstance(value, str):
+            continue
+        if re.search(r"[\r\n\x00]", name) or re.search(r"[\r\n\x00]", value):
+            continue
+        opts.extend(["-H", f"{name}: {value}"])
+    return tuple(opts)
+
+
+def fetch(url, options=(), headers=None):
     command = ["curl", "-q", "--fail", "--silent", "--location", "--globoff",
                "--proto", "=https,http", "--proto-redir", "=https,http",
-               "--connect-timeout", "5", "--max-time", "16", "--max-filesize", "33554432", *options, "--", url]
+               "--connect-timeout", "5", "--max-time", "16", "--max-filesize", "33554432",
+               *header_options(headers), *options, "--", url]
     response = subprocess.run(command, stdout=subprocess.PIPE)
     if response.returncode:
         raise ValueError(f"{urlsplit(url).hostname} request failed (curl {response.returncode})")
@@ -119,19 +135,170 @@ def cinemeta_search(mode, kind, query, label):
     return rows
 
 
-def catalog(provider, mode, query):
+def decode_devalue(pool):
+    if not isinstance(pool, list) or not pool:
+        return None
+    cache = {}
+    special = {"Date", "Set", "Map", "RegExp", "BigInt", "URL", "URLSearchParams"}
+
+    def resolve(val):
+        if isinstance(val, int) and not isinstance(val, bool):
+            if val < 0 or val >= len(pool):
+                return None
+            if val in cache:
+                return cache[val]
+            raw = pool[val]
+            if isinstance(raw, list):
+                if raw and isinstance(raw[0], str) and raw[0] in special:
+                    result = resolve(raw[1]) if len(raw) > 1 else None
+                    cache[val] = result
+                    return result
+                out = []
+                cache[val] = out
+                out.extend(resolve(item) for item in raw)
+                return out
+            if isinstance(raw, dict):
+                out = {}
+                cache[val] = out
+                for k, v in raw.items():
+                    out[k] = resolve(v)
+                return out
+            cache[val] = raw
+            return raw
+        return val
+
+    return resolve(0)
+
+
+def miruro_load(path, query="", cache=None):
+    url = f"{MIRURO}{path}" + (f"?{query}" if query else "")
+    cache_path = Path(cache, "mr-" + hashlib.sha256(url.encode()).hexdigest() + ".json") if cache else None
+    if cache_path and cache_path.exists():
+        return json.loads(cache_path.read_text(encoding="utf-8"))
+    headers = {"User-Agent": MIRURO_UA}
+    text = fetch(url, headers=headers)
+    chunks = [json.loads(line) for line in text.splitlines() if line.strip()]
+    if chunks and chunks[0].get("type") == "redirect":
+        loc = chunks[0].get("location") or ""
+        target = urljoin(MIRURO + "/", loc)
+        parts = urlsplit(target)
+        if parts.netloc != urlsplit(MIRURO).netloc:
+            raise ValueError("Unexpected Miruro redirect")
+        data_path = parts.path.rstrip("/") + "/__data.json"
+        redirect_url = f"{parts.scheme}://{parts.netloc}{data_path}" + (f"?{parts.query}" if parts.query else "")
+        text = fetch(redirect_url, headers=headers)
+        chunks = [json.loads(line) for line in text.splitlines() if line.strip()]
+    root, promises = {}, {}
+    for doc in chunks:
+        if doc.get("type") == "data":
+            nodes = doc.get("nodes") or []
+            for idx, node in enumerate(nodes):
+                if node and node.get("type") == "data" and (idx > 0 or len(nodes) == 1):
+                    decoded = decode_devalue(node.get("data"))
+                    if isinstance(decoded, dict):
+                        root = decoded
+        elif doc.get("type") == "chunk" and "id" in doc:
+            raw = doc.get("data")
+            promises[doc["id"]] = decode_devalue(raw) if isinstance(raw, list) else raw
+    for key, value in list(root.items()):
+        if isinstance(value, list) and len(value) == 2 and value[0] == "Promise" and value[1] in promises:
+            root[key] = promises[value[1]]
+    if cache_path:
+        cache_path.write_text(json.dumps(root, ensure_ascii=False), encoding="utf-8")
+    return root
+
+
+def miruro_catalog_rows(items, mode="search"):
+    rows = []
+    seen = set()
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        anime_id = str(item.get("id") or item.get("animeId") or "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", anime_id) or anime_id in seen:
+            continue
+        fmt = str(item.get("format") or "").upper()
+        if mode == "movie" and fmt != "MOVIE":
+            continue
+        if mode == "tv-show" and fmt == "MOVIE":
+            continue
+        title_obj = item.get("title")
+        if isinstance(title_obj, dict):
+            title = clean(title_obj.get("english") or title_obj.get("romaji") or title_obj.get("native"))
+        else:
+            title = clean(title_obj)
+        if not title:
+            continue
+        counts = item.get("episode_counts") or item.get("episodeCounts") or {}
+        sub_count = int(numeric(counts.get("sub"))) if isinstance(counts, dict) else 0
+        dub_count = int(numeric(counts.get("dub"))) if isinstance(counts, dict) else 0
+        ep_count = int(numeric(item.get("episode_count") or item.get("episodeCount") or max(sub_count, dub_count)))
+        kind = "movie" if fmt == "MOVIE" and ep_count <= 1 else "tv"
+        year = str(item.get("season_year") or item.get("seasonYear") or "")[:4]
+        parts = []
+        if kind == "movie":
+            if sub_count and dub_count:
+                parts.append("sub / dub")
+            elif dub_count:
+                parts.append("dub")
+            elif sub_count:
+                parts.append("sub")
+        else:
+            avail = []
+            if sub_count:
+                avail.append(f"sub {sub_count}")
+            if dub_count:
+                avail.append(f"dub {dub_count}")
+            if avail:
+                parts.append(" / ".join(avail))
+        tag = "anime movie" if kind == "movie" else "anime"
+        details = " · ".join([tag, *( [year] if year else [] ), *parts, "Miruro"])
+        cover = web_url(item.get("cover_url") or item.get("coverUrl")) or "-"
+        seen.add(anime_id)
+        rows.append((cover, "mr-" + anime_id, kind, f"{title} [{details}]", "mr-" + anime_id))
+    return rows[:26]
+
+
+def miruro_search(mode, query, anime_mode="sub"):
+    query = clean(query)
+    if query:
+        data = miruro_load("/search/__data.json", urlencode({"q": query}))
+        return miruro_catalog_rows(data.get("items"))
+    if mode == "home":
+        data = miruro_load("/__data.json")
+        side = data.get("sideLists") or {}
+        items = list(data.get("hero") or []) + list(side.get("airing") or [])
+        rows = miruro_catalog_rows(items)
+        if rows:
+            return rows
+    elif mode in ("anime", "movie", "tv-show"):
+        data = miruro_load("/__data.json")
+        rails = data.get("rails") or {}
+        track_key = "dub" if str(anime_mode).lower() == "dub" else "sub"
+        items = list(rails.get(track_key) or rails.get("sub") or [])
+        rows = miruro_catalog_rows(items, mode=mode)
+        if rows:
+            return rows
+    data = miruro_load("/search/__data.json")
+    return miruro_catalog_rows(data.get("items"), mode=mode if mode in ("movie", "tv-show") else "search")
+
+
+def catalog(provider, mode, query, anime_mode="sub"):
     jobs = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-        if provider in ("archive", "auto"):
-            jobs.append(pool.submit(archive_search, mode, query))
-        if provider in ("cineruv", "vidsrc", "auto"):
-            label = "VidSrc browser" if provider == "vidsrc" else "Cineruv"
-            if mode != "tv-show":
-                jobs.append(pool.submit(cinemeta_search, mode, "movie", query, label))
-            if mode != "movie":
-                jobs.append(pool.submit(cinemeta_search, mode, "series", query, label))
+        if provider in ("anime", "miruro") or (provider == "auto" and mode == "anime"):
+            jobs.append(pool.submit(miruro_search, mode, query, anime_mode))
+        else:
+            if provider in ("archive", "auto"):
+                jobs.append(pool.submit(archive_search, mode, query))
+            if provider in ("cineruv", "vidsrc", "auto"):
+                label = "VidSrc browser" if provider == "vidsrc" else "Cineruv"
+                if mode != "tv-show":
+                    jobs.append(pool.submit(cinemeta_search, mode, "movie", query, label))
+                if mode != "movie":
+                    jobs.append(pool.submit(cinemeta_search, mode, "series", query, label))
         if not jobs:
-            raise ValueError(f"Unknown provider {provider!r}. Choose auto, cineruv, archive, vidsrc, Vidcloud or UpCloud.")
+            raise ValueError(f"Unknown provider {provider!r}. Choose auto, cineruv, archive, vidsrc, anime, miruro, Vidcloud or UpCloud.")
         groups = []
         failed = []
         for job in jobs:
@@ -187,6 +354,54 @@ def archive_episodes(data):
     return entries
 
 
+def miruro_episodes(media, cache):
+    anime_id = media[3:]
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", anime_id):
+        raise ValueError("Unknown anime identifier")
+    data = miruro_load(f"/watch/{anime_id}/x/__data.json", "ep=1", cache)
+    media_info = data.get("media") or {}
+    counts = media_info.get("episodeCounts") or {}
+    raw_episodes = (data.get("episodesData") or {}).get("episodes") or []
+    source_tracks = {t.get("track") for t in ((data.get("sourcesData") or {}).get("tracks") or [])
+                     if isinstance(t, dict) and t.get("providers")}
+    sub_count = int(numeric(counts.get("sub"))) if isinstance(counts, dict) else 0
+    dub_count = int(numeric(counts.get("dub"))) if isinstance(counts, dict) else 0
+    has_sub = bool(sub_count) or "ssub" in source_tracks or "sub" in source_tracks
+    has_dub = bool(dub_count) or "dub" in source_tracks
+    if not has_sub and not has_dub:
+        has_sub = True
+
+    formatted = []
+    for item in raw_episodes:
+        if not isinstance(item, dict):
+            continue
+        num = item.get("number")
+        if num is None:
+            continue
+        key = str(int(num)) if isinstance(num, (int, float)) and float(num).is_integer() else str(num)
+        ep_title = clean(item.get("title"))
+        label = f"{key}. {ep_title}" if ep_title and ep_title.casefold() != f"episode {key}" else f"Episode {key}"
+        formatted.append((numeric(key), key, label))
+    formatted.sort(key=lambda entry: entry[0])
+
+    def build_map(limit):
+        if formatted:
+            if limit and len(formatted) > limit:
+                filtered = [entry for entry in formatted if entry[0] <= limit]
+                if filtered:
+                    return {key: label for _, key, label in filtered}
+            return {key: label for _, key, label in formatted}
+        total = limit or int(numeric(media_info.get("episodes"))) or 1
+        return {str(i): f"Episode {i}" for i in range(1, total + 1)}
+
+    tracks = {}
+    if has_sub:
+        tracks["sub"] = build_map(0)
+    if has_dub:
+        tracks["dub"] = build_map(dub_count)
+    return tracks
+
+
 def available_episodes(media, cache):
     if media.startswith("ia-"):
         data = cached_json(f"{ARCHIVE}/metadata/{quote(media[3:], safe='')}", cache)
@@ -194,6 +409,8 @@ def available_episodes(media, cache):
         for season, _, display, identity, _ in archive_episodes(data):
             seasons.setdefault(season, {})[identity] = display
         return seasons
+    if media.startswith("mr-"):
+        return miruro_episodes(media, cache)
     if not re.fullmatch(r"tt[0-9]+", media):
         raise ValueError("Unknown series identifier")
     data = cached_json(f"{CINEMETA}/meta/series/{media}.json", cache)
@@ -294,10 +511,11 @@ def playlist_variants(url, lines):
     return variants
 
 
-def video_probe(url, encrypted=False):
+def video_probe(url, encrypted=False, headers=None):
     # Some CDNs ignore Range. Close the pipe after a small read instead of buffering a segment.
     with subprocess.Popen(["curl", "-qfsSL", "--proto", "=http,https", "--proto-redir", "=http,https",
-                           "--connect-timeout", "3", "--max-time", "6", "--range", "0-1023", "--", url],
+                           "--connect-timeout", "3", "--max-time", "6", "--range", "0-1023",
+                           *header_options(headers), "--", url],
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
         try:
             head = process.stdout.read(1024)
@@ -308,6 +526,40 @@ def video_probe(url, encrypted=False):
     return (encrypted or head[:1] == b"G" or head[4:8] in (b"ftyp", b"moof", b"styp", b"sidx", b"mdat", b"moov")
             or head.startswith((b"ID3", b"\x1aE\xdf\xa3", b"RIFF", b"OggS", b"\0\0\1\xba", b"\0\0\1\xb3"))
             or (len(head) >= 198 and head[4] == head[196] == 0x47))  # Blu-ray M2TS
+
+
+def audio_rendition(url, lines, wanted_lang):
+    audio_lines = [line for line in lines if line.startswith("#EXT-X-MEDIA:") and "TYPE=AUDIO" in line]
+    if not audio_lines:
+        return ("", False, True)
+    parsed = []
+    for line in audio_lines:
+        uri_match = re.search(r'URI="([^"]+)"', line)
+        if not uri_match:
+            continue
+        uri = web_url(urljoin(url, uri_match[1]))
+        if not uri:
+            continue
+        lang = (re.search(r'LANGUAGE="([^"]*)"', line) or ["", ""])[1].lower()
+        name = (re.search(r'NAME="([^"]*)"', line) or ["", ""])[1].lower()
+        default = "DEFAULT=YES" in line
+        parsed.append((uri, lang, name, default))
+    if not parsed:
+        return ("", False, True)
+    if wanted_lang == "en":
+        for uri, lang, name, _ in parsed:
+            if lang.startswith("en") or "english" in name or "dub" in name:
+                return (uri, True, True)
+        return ("", True, False)
+    if wanted_lang == "ja":
+        for uri, lang, name, _ in parsed:
+            if lang.startswith("ja") or lang.startswith("jp") or "japanese" in name:
+                return (uri, True, True)
+        return ("", True, False)
+    for uri, _, _, default in parsed:
+        if default:
+            return (uri, True, True)
+    return (parsed[0][0], True, True)
 
 
 def verified_hls(url, target):
@@ -329,6 +581,125 @@ def verified_hls(url, target):
         return None
     # Preserve audio/subtitle rendition groups in a multitrack master.
     return url if any(line.startswith("#EXT-X-MEDIA:") for line in first) else media_url
+
+
+def verified_anime_hls(url, target, headers, audio_lang):
+    if not web_url(url):
+        return None
+    first = fetch(url, ("--max-time", "6"), headers=headers).splitlines()
+    if not first or first[0].strip() != "#EXTM3U":
+        return None
+    audio_url, has_audio, matched = audio_rendition(url, first, audio_lang)
+    if has_audio and not matched:
+        return None
+    variants = playlist_variants(url, first)
+    height = 0
+    media_url, media = url, first
+    if variants:
+        height, media_url = min(variants, key=lambda v: (v[0] > target, abs(v[0] - target)))
+        media = fetch(media_url, ("--max-time", "6"), headers=headers).splitlines()
+    if not any(line.startswith("#EXTINF:") for line in media):
+        return None
+    segment = next((line for line in media if line and not line.startswith("#")), "")
+    if not segment or not video_probe(urljoin(media_url, segment), any(
+            line.startswith("#EXT-X-KEY:") and "METHOD=AES-128" in line for line in media), headers=headers):
+        return None
+    if audio_url:
+        audio_media = fetch(audio_url, ("--max-time", "6"), headers=headers).splitlines()
+        audio_seg = next((line for line in audio_media if line and not line.startswith("#")), "")
+        if not audio_seg or not video_probe(urljoin(audio_url, audio_seg), any(
+                line.startswith("#EXT-X-KEY:") and "METHOD=AES-128" in line for line in audio_media), headers=headers):
+            return None
+    return (media_url, audio_url, height)
+
+
+def miruro_result(media, kind, audio, episode, quality, cache):
+    anime_id = media[3:]
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", anime_id):
+        raise ValueError("Invalid anime identifier")
+    mode = "dub" if str(audio).lower() == "dub" else "sub"
+    ep_num = str(episode or "1")
+    data = miruro_load(f"/watch/{anime_id}/x/__data.json", urlencode({"ep": ep_num}), cache)
+    tracks_data = (data.get("sourcesData") or {}).get("tracks") or []
+    wanted_tracks = ("dub",) if mode == "dub" else ("ssub", "sub")
+    by_track = {t.get("track"): t.get("providers") or [] for t in tracks_data if isinstance(t, dict) and t.get("track")}
+    available = sorted({"dub" if k == "dub" else "sub" for k, provs in by_track.items() if provs})
+    if not any(by_track.get(t) for t in wanted_tracks):
+        suffix = f" (available: {', '.join(available)})" if available else ""
+        raise ValueError(f"Miruro has no {mode} stream for episode {ep_num}{suffix}")
+    target = int(quality or 1080)
+    audio_lang = "en" if mode == "dub" else "ja"
+    provider_rank = {name: idx for idx, name in enumerate(MIRURO_PROVIDERS)}
+    failures = []
+    for track_name in wanted_tracks:
+        providers = sorted(
+            [p for p in by_track.get(track_name, []) if isinstance(p, dict)],
+            key=lambda p: provider_rank.get(str(p.get("provider") or "").lower(), len(MIRURO_PROVIDERS)),
+        )
+        for prov in providers:
+            raw_subs = [s for s in (prov.get("subtitles") or []) if isinstance(s, dict) and web_url(s.get("file"))]
+            raw_subs.sort(key=lambda s: (
+                not bool(s.get("default")),
+                any(word in clean(s.get("label")).lower() for word in ("forced", "signs")),
+            ))
+            sub_tracks = []
+            for sub in raw_subs:
+                code = clean(sub.get("language")).lower()
+                label = clean(sub.get("label")) or LANGUAGES.get(code, code) or "english"
+                sub_tracks.append({
+                    "file": web_url(sub.get("file")),
+                    "label": label,
+                    "language": code,
+                    "kind": "captions",
+                })
+            for server in prov.get("servers") or []:
+                if not isinstance(server, dict):
+                    continue
+                srv_headers = server.get("headers") if isinstance(server.get("headers"), dict) else {}
+                referer = web_url(srv_headers.get("Referer") or srv_headers.get("referer"))
+                origin = web_url(srv_headers.get("Origin") or srv_headers.get("origin"))
+                if not origin and referer:
+                    parts = urlsplit(referer)
+                    origin = f"{parts.scheme}://{parts.netloc}"
+                req_headers = {"User-Agent": MIRURO_UA}
+                if referer:
+                    req_headers["Referer"] = referer
+                if origin:
+                    req_headers["Origin"] = origin
+                for stream in server.get("streams") or []:
+                    if not isinstance(stream, dict):
+                        continue
+                    url = web_url(stream.get("url"))
+                    if not url:
+                        continue
+                    is_hls = str(stream.get("format") or "").lower() == "hls" or ".m3u8" in urlsplit(url).path
+                    try:
+                        if is_hls:
+                            verified = verified_anime_hls(url, target, req_headers, audio_lang)
+                            if not verified:
+                                continue
+                            selected, audio_file, height = verified
+                            stream_type = "hls"
+                        else:
+                            if not video_probe(url, headers=req_headers):
+                                continue
+                            selected, audio_file = url, ""
+                            q_match = re.search(r"(\d{3,4})", str(stream.get("quality") or ""))
+                            height = int(q_match[1]) if q_match else 0
+                            stream_type = "mp4"
+                        return {
+                            "provider": "Miruro",
+                            "audio": mode,
+                            "track": track_name,
+                            "referer": referer,
+                            "origin": origin,
+                            "audio_file": audio_file,
+                            "sources": [{"file": selected, "type": stream_type, "height": height}],
+                            "tracks": sub_tracks,
+                        }
+                    except (OSError, ValueError) as exc:
+                        failures.append(str(exc))
+    raise ValueError(f"Miruro has no playable {mode} stream for episode {ep_num}" + (f" ({failures[-1]})" if failures else ""))
 
 
 def cineruv_result(media, kind, season, episode, quality, cache):
@@ -401,7 +772,20 @@ def main(args):
     elif command in ("seasons", "episodes"):
         media, season = args
         seasons = available_episodes(media, cache)
-        if command == "seasons":
+        if media.startswith("mr-"):
+            if command == "seasons":
+                preferred = "dub" if str(season).lower() == "dub" else "sub"
+                order = [t for t in (preferred, "sub" if preferred == "dub" else "dub") if t in seasons]
+                rows = []
+                for track_key in order:
+                    count = len(seasons[track_key])
+                    name = "Dub" if track_key == "dub" else "Sub"
+                    suffix = f" ({count} episode{'s' if count != 1 else ''})" if count > 1 else ""
+                    rows.append((f"{name}{suffix}", track_key))
+            else:
+                track_key = "dub" if str(season).lower() == "dub" else "sub"
+                rows = [(title, episode) for episode, title in seasons.get(track_key, {}).items()]
+        elif command == "seasons":
             rows = []
             for number in sorted(seasons, key=lambda n: (n == 0, n)):
                 label = f"Season {number}" if number else ("Episodes" if media.startswith("ia-") else "Specials")
@@ -414,6 +798,8 @@ def main(args):
             raise ValueError("Quality must be a height in pixels (for example 720)")
         if media.startswith("ia-"):
             result = archive_result(media, kind, episode, quality, cache)
+        elif media.startswith("mr-"):
+            result = miruro_result(media, kind, season, episode, quality, cache)
         elif provider == "vidsrc":
             result = browser_result(media, kind, season, episode)
         else:
@@ -440,6 +826,8 @@ def main(args):
         direct = next(filter(None, links), "")
         embed = web_url(data.get("browser_url")) or web_url(data.get("embed_url"))
         referer = web_url(data.get("referer") or data.get("referrer"))
+        origin = web_url(data.get("origin"))
+        audio_file = web_url(data.get("audio_file"))
         if not direct and not embed:
             raise ValueError("Provider returned no playable sources")
         if quality and direct and not data.get("provider") and urlsplit(direct).path.endswith(".m3u8"):
@@ -451,12 +839,15 @@ def main(args):
         print(direct)
         print(embed)
         print(referer)
+        print(origin)
+        print(audio_file)
         if no_subs != "true":
             wanted = LANGUAGES.get(language.casefold(), language.casefold())
             for track in data.get("tracks", []):
                 label = clean(track.get("label")).casefold()
+                lang = clean(track.get("language")).casefold()
                 link = web_url(track.get("file"))
-                if link and (wanted == LANGUAGES.get(label, label) or wanted in label):
+                if link and (wanted == LANGUAGES.get(lang, lang) or wanted == LANGUAGES.get(label, label) or wanted in label):
                     print(link)
         return
     elif command == "open":

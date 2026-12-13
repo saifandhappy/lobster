@@ -1,14 +1,16 @@
 #!/usr/bin/env sh
 
-LOBSTER_VERSION="5.0.0"
+LOBSTER_VERSION="5.1.0"
 
 ### Help Function ###
 usage() {
     printf "
   Usage: %s [options] [query]
-  If a query is provided, it will be used to search for a Movie/TV Show
+  If a query is provided, it will be used to search for a Movie/TV Show (or Anime with -a/--anime)
 
   Options:
+    -a, --anime
+      Search and watch anime with switchable sub and dub audio
     -c, --continue
       Continue watching from current history
     --clear-history, --delete-history
@@ -17,6 +19,8 @@ usage() {
       Downloads movie or episode that is selected (if no path is provided, it defaults to the current directory)
     --discord, --discord-presence, --rpc, --presence
       Enables discord rich presence (beta feature, but should work fine on Linux)
+    --dub
+      Select English dub audio for anime (implies --anime unless another provider is set)
     -e, --edit
       Edit config file using an editor defined with lobster_editor in the config (\$EDITOR by default)
     -h, --help
@@ -32,15 +36,17 @@ usage() {
     -n, --no-subs
       Disable subtitles
     -p, --provider
-      Select a catalog or stream provider (default: auto)
+      Select a catalog or stream provider (default: auto; use anime or miruro for anime)
     -q, --quality
       Prefer a video height when the source offers quality choices
-    -r, --recent [movies|tv]
-      Lets you select from the most recent movies or tv shows (if no argument is provided, it defaults to movies)
+    -r, --recent [movies|tv|anime]
+      Lets you select from the most recent movies, tv shows, or anime (defaults to movies, or anime with --anime)
     -s, --syncplay
       Use Syncplay to watch with friends
+    --sub
+      Select Japanese audio with subtitles for anime (default)
     -t, --trending
-      Lets you select from the most popular movies and shows
+      Lets you select from the most popular movies, shows, or anime
     -u, -U, --update
       Update the script
     -v, -V, --version
@@ -56,6 +62,7 @@ usage() {
     ${0##*/} -i a silent voice --rofi
     ${0##*/} -l spanish -q 720 fight club -i -d
     ${0##*/} -l spanish blade runner --json
+    ${0##*/} --anime --dub cowboy bebop
 
 " "${0##*/}"
 }
@@ -84,6 +91,15 @@ partial_dir=''
 presence_pid=''
 previous_media_id=''
 previous_episode=''
+origin=''
+audio_file=''
+anime_mode_explicit='false'
+explicit_subs_language='false'
+explicit_provider='false'
+interactive_catalog='false'
+anime_single_track='false'
+switch_target=''
+switch_label=''
 LOBSTER_UEBERZUG_SOCKET=''
 STATE=""
 
@@ -177,6 +193,8 @@ configuration() {
     [ -z "$remove_tmp_lobster" ] && remove_tmp_lobster="true"
     [ -z "$json_output" ] && json_output="false"
     [ -z "$discord_presence" ] && discord_presence="false"
+    [ -z "$anime" ] && anime="false"
+    [ -z "$anime_mode" ] && anime_mode="sub"
 }
 
 {
@@ -220,9 +238,55 @@ configuration() {
         esac
         return "$rc"
     }
+    is_anime_media() {
+        case "$media_id" in
+            mr-*) return 0 ;;
+            *) return 1 ;;
+        esac
+    }
+    anime_track_label() {
+        case "$1" in
+            dub) printf '%s\n' 'Dub' ;;
+            *) printf '%s\n' 'Sub' ;;
+        esac
+    }
     ### User Prompts ###
     prompt_to_continue() {
-        if [ "$media_type" = "tv" ]; then
+        if is_anime_media; then
+            if [ "$season_id" = "dub" ]; then
+                switch_target="sub"
+                switch_label="Switch to Sub"
+            else
+                switch_target="dub"
+                switch_label="Switch to Dub"
+            fi
+            can_switch="false"
+            if [ "$media_type" = "movie" ]; then
+                switch_tracks=$(season_rows 2>/dev/null)
+                if printf '%s\n' "$switch_tracks" | awk -F '\t' -v t="$switch_target" '$2 == t {found=1} END {exit !found}'; then
+                    can_switch="true"
+                fi
+            else
+                switch_eps=$(source_tool episodes "$media_id" "$switch_target" 2>/dev/null)
+                if printf '%s\n' "$switch_eps" | awk -F '\t' -v id="$data_id" '$2 == id {found=1} END {exit !found}'; then
+                    can_switch="true"
+                fi
+            fi
+            if [ "$media_type" = "tv" ]; then
+                if [ "$can_switch" = "true" ]; then
+                    menu_items="Next episode${nl}Replay episode${nl}${switch_label}${nl}Select episode${nl}Search${nl}Exit"
+                else
+                    menu_items="Next episode${nl}Replay episode${nl}Select episode${nl}Search${nl}Exit"
+                fi
+            else
+                if [ "$can_switch" = "true" ]; then
+                    menu_items="${switch_label}${nl}Replay${nl}Search${nl}Exit"
+                else
+                    menu_items="Replay${nl}Search${nl}Exit"
+                fi
+            fi
+            continue_choice=$(printf '%s\n' "$menu_items" | launcher "Select (${season_title}): ")
+        elif [ "$media_type" = "tv" ]; then
             continue_choice=$(printf "Next episode\nReplay episode\nExit\nSearch" | launcher "Select: ")
         else
             continue_choice=$(printf "Exit\nSearch" | launcher "Select: ")
@@ -233,18 +297,23 @@ configuration() {
 
     ### Searching/Selecting ###
     get_input() {
+        search_prompt="Search Movie/TV Show"
+        if [ "$anime" = "true" ] || [ "$provider" = "anime" ] || [ "$provider" = "miruro" ]; then
+            search_prompt="Search Anime"
+        fi
         if [ "$use_external_menu" = "false" ]; then
-            printf "Search Movie/TV Show: " >&2 && read -r query
+            printf "%s: " "$search_prompt" >&2 && read -r query
         else
             if [ -n "$rofi_prompt_config" ]; then
-                query=$(printf "" | rofi -kb-mode-next "" -kb-mode-previous "" -kb-custom-1 Shift+Left -theme "$rofi_prompt_config" -sort -dmenu -i -width 1500 -p "" -mesg "Search Movie/TV Show")
+                query=$(printf "" | rofi -kb-mode-next "" -kb-mode-previous "" -kb-custom-1 Shift+Left -theme "$rofi_prompt_config" -sort -dmenu -i -width 1500 -p "" -mesg "$search_prompt")
             else
-                query=$(printf "" | launcher "Search Movie/TV Show")
+                query=$(printf "" | launcher "$search_prompt")
             fi
         fi
         rc=$?
         # rofi return exit code 1 when user submits custom text, so check >1 for exit
         [ "$rc" -gt 1 ] && exit 0
+        query=$(printf '%s' "$query" | tr -d '\r')
         if [ -z "$query" ]; then
             send_notification "Error" "1000" "" "No query provided"
             exit 1
@@ -269,11 +338,29 @@ configuration() {
                     exit 1
                 }
                 ;;
-            *) response=$(source_tool catalog "$provider" search "$1") || exit 1 ;;
+            *) response=$(source_tool catalog "$provider" search "$1" "$anime_mode") || exit 1 ;;
         esac
     }
     choose_search() {
         if [ -z "$response" ]; then
+            if [ -z "$query" ] && [ "$interactive_catalog" = "true" ]; then
+                category=$(printf "Movies & TV\nAnime\n" | launcher "Choose a category: ")
+                rc=$?
+                if [ "$rc" -eq "$BACK_CODE" ] || { [ "$rc" -ne 0 ] && [ "$rc" -ne "$FORWARD_CODE" ]; }; then
+                    exit 0
+                fi
+                case "$category" in
+                    Anime)
+                        anime="true"
+                        provider="anime"
+                        ;;
+                    "Movies & TV")
+                        anime="false"
+                        provider="auto"
+                        ;;
+                    *) exit 0 ;;
+                esac
+            fi
             [ -z "$query" ] && get_input
             search "$query"
             [ -z "$response" ] && exit 1
@@ -281,6 +368,10 @@ configuration() {
         STATE="MEDIA"
     }
     choose_media() {
+        media_prompt="Choose a movie or TV show: "
+        if [ "$anime" = "true" ] || [ "$provider" = "anime" ] || [ "$provider" = "miruro" ]; then
+            media_prompt="Choose an anime: "
+        fi
         if [ "$image_preview" = "true" ]; then
             if [ "$use_external_menu" = false ] && [ "$use_ueberzugpp" = true ]; then dep_ch ueberzugpp; fi
             maybe_download_thumbnails "$response"
@@ -288,7 +379,7 @@ configuration() {
             rc=$?
             choice=$(printf '%s\n' "$response" | awk -F '\t' -v id="$media_id" -v type="$media_type" '$2==id && $3==type {print; exit}')
         else
-            choice=$(printf '%s\n' "$response" | launcher "Choose a movie or TV show: " "4")
+            choice=$(printf '%s\n' "$response" | launcher "$media_prompt" "4")
             rc=$?
         fi
         image_link=$(printf '%s' "$choice" | cut -f1)
@@ -313,7 +404,50 @@ configuration() {
             exit 0
         fi
 
-        if [ "$media_type" = "tv" ]; then
+        if is_anime_media; then
+            anime_single_track="false"
+            if [ "$anime_mode_explicit" = "true" ]; then
+                seasons=$(season_rows) || exit 1
+                track_count=$(printf '%s\n' "$seasons" | awk 'NF {n++} END {print n + 0}')
+                [ "$track_count" -le 1 ] && anime_single_track="true"
+                matched_track=$(printf '%s\n' "$seasons" | awk -F '\t' -v mode="$anime_mode" '$2 == mode {print; exit}')
+                if [ -n "$matched_track" ]; then
+                    season_id="$anime_mode"
+                    season_title=$(anime_track_label "$season_id")
+                else
+                    requested_label=$(anime_track_label "$anime_mode")
+                    if [ "$json_output" = "true" ] || [ "$download" = "true" ]; then
+                        printf 'Lobster: %s is not available in %s.\n' "$title" "$requested_label" >&2
+                        exit 1
+                    fi
+                    fallback_id=$(printf '%s\n' "$seasons" | head -n 1 | cut -f2)
+                    fallback_label=$(anime_track_label "$fallback_id")
+                    fallback_choice=$(printf 'Watch in %s\nBack\nExit\n' "$fallback_label" | launcher "$title is not available in $requested_label: ")
+                    rc=$?
+                    if [ "$rc" -eq "$BACK_CODE" ] || [ "$fallback_choice" = "Back" ]; then
+                        STATE="MEDIA"
+                        return 0
+                    fi
+                    if [ "$fallback_choice" != "Watch in $fallback_label" ]; then
+                        exit 0
+                    fi
+                    season_id="$fallback_id"
+                    season_title="$fallback_label"
+                fi
+                if [ "$media_type" = "tv" ]; then
+                    STATE="EPISODE"
+                else
+                    data_id="1"
+                    episode_id="1"
+                    episode_title="$title"
+                    api_media_id="$season_id"
+                    keep_running="true"
+                    STATE="PLAY"
+                fi
+            else
+                STATE="SEASON"
+            fi
+        elif [ "$media_type" = "tv" ]; then
             STATE="SEASON"
         else
             keep_running="true"
@@ -322,6 +456,7 @@ configuration() {
     }
     season_rows() {
         case "$media_id" in
+            mr-*) source_tool seasons "$media_id" "$anime_mode" ;;
             tt* | ia-*) source_tool seasons "$media_id" "" ;;
             *) curl -qfsSL --connect-timeout 5 --max-time 16 "https://$base/ajax/v2/tv/seasons/$media_id" |
                 $sed -nE 's@.*href=".*-([0-9]*)">(.*)</a>@\2\t\1@p' ;;
@@ -329,7 +464,7 @@ configuration() {
     }
     episode_rows() {
         case "$media_id" in
-            tt* | ia-*) source_tool episodes "$media_id" "$season_id" ;;
+            mr-* | tt* | ia-*) source_tool episodes "$media_id" "$season_id" ;;
             *) curl -qfsSL --connect-timeout 5 --max-time 16 "https://$base/ajax/v2/season/episodes/$season_id" |
                 $sed ':a;N;$!ba;s/\n//g;s/class="nav-item"/\n/g' |
                 $sed -nE 's@.*data-id="([0-9]*)".*title="([^"]*)">.*@\2\t\1@p' | $hxunent ;;
@@ -341,6 +476,40 @@ configuration() {
             printf '%s\n' 'No seasons available.' >&2
             exit 1
         }
+        if is_anime_media; then
+            track_count=$(printf '%s\n' "$seasons" | awk 'NF {n++} END {print n + 0}')
+            if [ "$track_count" -eq 1 ]; then
+                anime_single_track="true"
+                season_line=$(printf '%s\n' "$seasons" | head -n 1)
+            else
+                anime_single_track="false"
+                season_line=$(printf '%s\n' "$seasons" | launcher "Select audio (Sub/Dub)${previous_episode:+ ($previous_episode)}: " "1")
+                rc=$?
+                if [ "$rc" -eq "$BACK_CODE" ]; then
+                    if [ -n "$response" ]; then
+                        STATE=MEDIA
+                    else
+                        STATE=SEARCH
+                    fi
+                    return
+                fi
+                if [ "$rc" -ne 0 ] && [ "$rc" -ne "$FORWARD_CODE" ]; then exit 0; fi
+            fi
+            [ -n "$season_line" ] || exit 1
+            season_id=$(printf '%s' "$season_line" | cut -f2)
+            season_title=$(anime_track_label "$season_id")
+            if [ "$media_type" = "movie" ]; then
+                data_id="1"
+                episode_id="1"
+                episode_title="$title"
+                api_media_id="$season_id"
+                keep_running="true"
+                STATE=PLAY
+            else
+                STATE=EPISODE
+            fi
+            return
+        fi
         season_line=$(printf '%s\n' "$seasons" | launcher "Select a season${previous_episode:+ ($previous_episode)}: " "1")
         rc=$?
         if [ "$rc" -eq "$BACK_CODE" ]; then
@@ -362,7 +531,15 @@ configuration() {
         ep_line=$(printf '%s\n' "$episodes" | launcher "Select an episode${previous_episode:+ ($previous_episode)}: " "1")
         rc=$?
         if [ "$rc" -eq "$BACK_CODE" ]; then
-            STATE=SEASON
+            if is_anime_media && [ "$anime_single_track" = "true" ]; then
+                if [ -n "$response" ]; then
+                    STATE=MEDIA
+                else
+                    STATE=SEARCH
+                fi
+            else
+                STATE=SEASON
+            fi
             return
         fi
         if [ "$rc" -ne 0 ] && [ "$rc" -ne "$FORWARD_CODE" ]; then exit 0; fi
@@ -377,6 +554,9 @@ configuration() {
         episodes=$(episode_rows) || exit 1
         next_episode=$(printf '%s\n' "$episodes" | awk -F '\t' -v id="$data_id" 'found {print; exit} $2 == id {found=1}')
         [ -z "$next_episode" ] || return 0
+        if is_anime_media; then
+            return 0
+        fi
         seasons=$(season_rows) || exit 1
         following=$(printf '%s\n' "$seasons" | awk -F '\t' -v id="$season_id" 'found {print; exit} $2 == id {found=1}')
         [ -n "$following" ] || return 0
@@ -511,10 +691,14 @@ EOF
     resolve_media() {
         native_only=false
         if [ "$download" = true ] || [ "$player" = syncplay ]; then native_only=true; fi
+        playback_no_subs="$no_subs"
+        if is_anime_media && [ "$season_id" = "dub" ] && [ "$download" = "true" ] && [ "$explicit_subs_language" != "true" ]; then
+            playback_no_subs="true"
+        fi
         case "$media_id" in
-            ia-* | tt*)
+            ia-* | tt* | mr-*)
                 source_tool resolve "$media_id" "$media_type" "$season_id" "$data_id" "$quality" "$provider" "$native_only" "$no_subs" >"$tmp_dir/source.json" || exit 1
-                source_tool playback "$subs_language" "$no_subs" "$quality" <"$tmp_dir/source.json" >"$tmp_dir/playback" || exit 1
+                source_tool playback "$subs_language" "$playback_no_subs" "$quality" <"$tmp_dir/source.json" >"$tmp_dir/playback" || exit 1
                 ;;
             *)
                 legacy_resolve || {
@@ -531,6 +715,8 @@ EOF
             IFS= read -r video_link
             IFS= read -r browser_url
             IFS= read -r referer
+            IFS= read -r origin
+            IFS= read -r audio_file
             subtitle_urls=$(cat)
         } <"$tmp_dir/playback"
         if [ -n "$browser_url" ]; then
@@ -614,7 +800,7 @@ EOF
         # Saved FlixHQ IDs predate the new catalogs. Let the viewer match the
         # title and episode, then carry their time into the selected source.
         case "$provider:$media_id" in
-            vidcloud:* | upcloud:* | *:ia-* | *:tt*) ;;
+            vidcloud:* | upcloud:* | *:ia-* | *:tt* | *:mr-*) ;;
             *)
                 previous_media_id=$media_id
                 if [ "$media_type" = tv ]; then previous_episode="$season_title, $episode_title"; fi
@@ -629,6 +815,24 @@ EOF
                 return
                 ;;
         esac
+        if is_anime_media; then
+            if [ "$media_type" = "movie" ]; then
+                case "$api_media_id" in
+                    dub) season_id="dub" ;;
+                    *) season_id="sub" ;;
+                esac
+                data_id="1"
+                episode_id="1"
+                episode_title="$title"
+            fi
+            if [ "$anime_mode_explicit" = "true" ]; then
+                season_id="$anime_mode"
+                if [ "$media_type" = "movie" ]; then
+                    api_media_id="$season_id"
+                fi
+            fi
+            season_title=$(anime_track_label "$season_id")
+        fi
         keep_running=true
         STATE=PLAY
         loop
@@ -637,17 +841,27 @@ EOF
 
     ### Video Playback ###
     play_video() {
-        [ "$media_type" = "tv" ] && displayed_title="$title - $season_title - $episode_title" || displayed_title="$title"
-        case $player in mpv_android | iSH) ;; *) dep_ch "$player" ;; esac
+        if [ "$media_type" = "tv" ]; then
+            displayed_title="$title - $season_title - $episode_title"
+        elif is_anime_media; then
+            displayed_title="$title ($season_title)"
+        else
+            displayed_title="$title"
+        fi
+        hide_subs="$no_subs"
+        if is_anime_media && [ "$season_id" = "dub" ] && [ "$explicit_subs_language" != "true" ]; then
+            hide_subs="true"
+        fi
+        case "$player" in mpv_android | iSH) ;; *) dep_ch "$player" ;; esac
         position=""
         completed=false
         if [ "$discord_presence" = true ]; then
             "$lobster_python" "$script_dir/lobster_runtime.py" presence "$title" "$displayed_title" "$image_link" &
             presence_pid=$!
         fi
-        case $player in
+        case "$player" in
             mpv | mpv.exe | iina | iina-cli | celluloid)
-                case $player in
+                case "$player" in
                     iina | iina-cli)
                         set -- "$player" --no-stdin
                         flag=--mpv-
@@ -662,16 +876,18 @@ EOF
                         ;;
                 esac
                 set -- "$@" "${flag}force-media-title=$displayed_title"
-                [ "$no_subs" != true ] || set -- "$@" "${flag}sid=no"
+                [ "$hide_subs" != true ] || set -- "$@" "${flag}sid=no"
                 [ -n "$resume_from" ] || [ -n "$continue_choice" ] || check_history
                 [ -z "$resume_from" ] || set -- "$@" "${flag}start=$resume_from"
                 [ -z "$referer" ] || set -- "$@" "${flag}referrer=$referer"
+                [ -z "$origin" ] || set -- "$@" "${flag}http-header-fields=Origin: $origin"
+                [ -z "$audio_file" ] || set -- "$@" "${flag}audio-file=$audio_file"
                 while IFS= read -r sub; do
                     [ -z "$sub" ] || set -- "$@" "${flag}sub-file=$sub"
                 done <<EOF
 $subtitle_urls
 EOF
-                if [ "$history" = true ]; then
+                if [ "$history" = true ] || is_anime_media; then
                     progress_hook="$script_dir/lobster-progress.lua"
                     LOBSTER_PROGRESS_FILE="$tmp_dir/progress"
                     if command -v cygpath >/dev/null 2>&1; then
@@ -695,8 +911,9 @@ EOF
                 ;;
             vlc)
                 set -- vlc --meta-title "$displayed_title"
-                [ "$no_subs" != true ] || set -- "$@" --no-spu
+                [ "$hide_subs" != true ] || set -- "$@" --no-spu
                 [ -z "$referer" ] || set -- "$@" "--http-referrer=$referer"
+                [ -z "$audio_file" ] || set -- "$@" "--input-slave=$audio_file"
                 while IFS= read -r sub; do
                     [ -z "$sub" ] || set -- "$@" "--sub-file=$sub"
                 done <<EOF
@@ -710,7 +927,19 @@ EOF
                 printf '\033]8;;vlc-x-callback://x-callback-url/stream?url=%s&sub=%s\007~ Tap to open VLC ~\033]8;;\007\n' "$video_link" "$first_sub"
                 sleep 5
                 ;;
-            syncplay) syncplay "$video_link" -- "--force-media-title=$displayed_title" ;;
+            syncplay)
+                set -- syncplay "$video_link" -- "--force-media-title=$displayed_title"
+                [ "$hide_subs" != true ] || set -- "$@" --sid=no
+                [ -z "$referer" ] || set -- "$@" "--referrer=$referer"
+                [ -z "$origin" ] || set -- "$@" "--http-header-fields=Origin: $origin"
+                [ -z "$audio_file" ] || set -- "$@" "--audio-file=$audio_file"
+                while IFS= read -r sub; do
+                    [ -z "$sub" ] || set -- "$@" "--sub-file=$sub"
+                done <<EOF
+$subtitle_urls
+EOF
+                "$@"
+                ;;
             *) "$player" "$video_link" ;;
         esac
     }
@@ -736,20 +965,46 @@ EOF
         # Publish the completed file only after FFmpeg has closed it.
         partial_dir=$(mktemp -d "$download_dir/.lobster.XXXXXXXX") || return 1
         video_input=$1
+        ext_picky=""
+        if ffmpeg -hide_banner -h demuxer=hls 2>/dev/null | grep -q 'extension_picky'; then
+            ext_picky="true"
+        fi
+        origin_header=""
+        if [ -n "$origin" ]; then
+            cr=$(printf '\r')
+            origin_header="Origin: ${origin}${cr}${nl}"
+        fi
         set -- ffmpeg -nostdin -v error -stats
+        [ "$ext_picky" != "true" ] || set -- "$@" -extension_picky 0
         [ -z "$referer" ] || set -- "$@" -referer "$referer"
+        [ -z "$origin_header" ] || set -- "$@" -headers "$origin_header"
         set -- "$@" -i "$video_input"
+        sub_start=1
+        if [ -n "$audio_file" ]; then
+            [ "$ext_picky" != "true" ] || set -- "$@" -extension_picky 0
+            [ -z "$referer" ] || set -- "$@" -referer "$referer"
+            [ -z "$origin_header" ] || set -- "$@" -headers "$origin_header"
+            set -- "$@" -i "$audio_file"
+            sub_start=2
+        fi
         count=0
         while IFS= read -r sub; do
             [ -z "$sub" ] && continue
+            [ -z "$referer" ] || set -- "$@" -referer "$referer"
+            [ -z "$origin_header" ] || set -- "$@" -headers "$origin_header"
             set -- "$@" -i "$sub"
             count=$((count + 1))
         done <<EOF
 $subtitle_urls
 EOF
-        set -- "$@" -map '0:v?' -map '0:a?'
-        i=1
-        while [ "$i" -le "$count" ]; do
+        if [ -n "$audio_file" ]; then
+            set -- "$@" -map '0:v:0?' -map '1:a:0?'
+        else
+            set -- "$@" -map '0:v?' -map '0:a?'
+        fi
+        i=$sub_start
+        sub_end=$((sub_start + count - 1))
+        while [ "$i" -le "$sub_end" ]; do
             set -- "$@" -map "$i:s:0"
             i=$((i + 1))
         done
@@ -787,7 +1042,7 @@ EOF
                     exit 1
                 }
                 ;;
-            *) response=$(source_tool catalog "$provider" "$1" "") || exit 1 ;;
+            *) response=$(source_tool catalog "$provider" "$1" "" "$anime_mode") || exit 1 ;;
         esac
     }
 
@@ -797,7 +1052,11 @@ EOF
             resolve_media
             if [ "$download" = true ]; then
                 name=$title
-                [ "$media_type" != tv ] || name="$title - $season_title - $episode_title"
+                if [ "$media_type" = tv ]; then
+                    name="$title - $season_title - $episode_title"
+                elif is_anime_media; then
+                    name="$title ($season_title)"
+                fi
                 download_video "$video_link" "$name"
                 exit "$?"
             fi
@@ -832,9 +1091,31 @@ EOF
                     fi
                     continue
                     ;;
-                "Replay episode")
+                "Replay episode" | "Replay")
                     resume_from=""
                     continue
+                    ;;
+                "Switch to Sub" | "Switch to Dub")
+                    season_id="$switch_target"
+                    season_title=$(anime_track_label "$season_id")
+                    anime_mode="$season_id"
+                    if [ "$media_type" = "movie" ]; then
+                        api_media_id="$season_id"
+                    fi
+                    if [ "$completed" != "true" ] && [ -n "$position" ]; then
+                        resume_from="$position"
+                    else
+                        resume_from=""
+                    fi
+                    send_notification "Switching to $season_title" "5000" "" "$title"
+                    continue
+                    ;;
+                "Select episode")
+                    resume_from=""
+                    continue_choice=""
+                    STATE=EPISODE
+                    keep_running=false
+                    return
                     ;;
                 "Search")
                     rm -f "$images_cache_dir"/*
@@ -883,12 +1164,21 @@ EOF
                 query="$query${query:+ }$*"
                 break
                 ;;
+            -a | --anime)
+                anime="true"
+                shift
+                ;;
             -c | --continue)
                 from_history=true
                 shift
                 ;;
             --clear-history | --delete-history)
                 clear_history=true
+                shift
+                ;;
+            --dub)
+                anime_mode="dub"
+                anime_mode_explicit="true"
                 shift
                 ;;
             -e | --edit)
@@ -900,7 +1190,7 @@ EOF
             -d | --download)
                 download="true"
                 shift
-                case $1 in '' | -*) ;; *)
+                case "$1" in '' | -*) ;; *)
                     download_dir=$1
                     shift
                     ;;
@@ -910,8 +1200,9 @@ EOF
             -i | --image-preview) image_preview="true" && shift ;;
             -j | --json) json_output="true" && shift ;;
             -l | --language)
+                explicit_subs_language="true"
                 shift
-                case $1 in '' | -*) subs_language=english ;; *)
+                case "$1" in '' | -*) subs_language=english ;; *)
                     subs_language=$1
                     shift
                     ;;
@@ -919,8 +1210,9 @@ EOF
                 ;;
             --rofi | --external-menu) use_external_menu="true" && shift ;;
             -p | --provider)
+                explicit_provider="true"
                 shift
-                case $1 in '' | -*) provider=auto ;; *)
+                case "$1" in '' | -*) provider=auto ;; *)
                     provider=$1
                     shift
                     ;;
@@ -928,12 +1220,12 @@ EOF
                 ;;
             -q | --quality)
                 shift
-                case $1 in '' | -*) quality=1080 ;; *)
+                case "$1" in '' | -*) quality=1080 ;; *)
                     quality=$1
                     shift
                     ;;
                 esac
-                case $quality in '' | *[!0-9]* | 0)
+                case "$quality" in '' | *[!0-9]* | 0)
                     printf 'Expected a positive video height.\n' >&2
                     exit 2
                     ;;
@@ -941,13 +1233,18 @@ EOF
                 ;;
             -r | --recent)
                 shift
-                case $1 in '' | -*) recent=movie ;; *)
+                case "$1" in '' | -*) recent=default ;; *)
                     recent=$1
                     shift
                     ;;
                 esac
                 ;;
             -s | --syncplay) player="syncplay" && shift ;;
+            --sub)
+                anime_mode="sub"
+                anime_mode_explicit="true"
+                shift
+                ;;
             -t | --trending) trending="1" && shift ;;
             -u | -U | --update) update_script ;;
             -v | -V | --version)
@@ -1010,19 +1307,55 @@ EOF
         fi
     fi
     provider=$(printf '%s' "$provider" | tr '[:upper:]' '[:lower:]')
+    anime_mode=$(printf '%s' "$anime_mode" | tr '[:upper:]' '[:lower:]')
+    case "$anime_mode" in
+        sub | dub) ;;
+        *)
+            printf 'Unknown anime mode: %s (choose sub or dub)\n' "$anime_mode" >&2
+            exit 2
+            ;;
+    esac
+    if [ "$anime_mode_explicit" = "true" ] && [ "$explicit_provider" != "true" ] && [ "$from_history" != "true" ]; then
+        anime="true"
+    fi
     if [ "$from_history" = true ]; then
         play_from_history
         exit "$?"
     fi
-    case $recent in "" | tv | movie) ;; movies) recent=movie ;; *)
-        printf 'Unknown recent category: %s\n' "$recent" >&2
-        exit 2
-        ;;
-    esac
     [ -z "$provider" ] && provider="auto"
+    if [ "$anime" = "true" ] && [ "$explicit_provider" != "true" ] && [ "$provider" = "auto" ]; then
+        provider="anime"
+    fi
+    if [ "$provider" = "anime" ] || [ "$provider" = "miruro" ]; then
+        anime="true"
+    fi
+    case "$recent" in
+        "") ;;
+        default)
+            if [ "$anime" = "true" ]; then
+                recent=anime
+            else
+                recent=movie
+            fi
+            ;;
+        tv | movie | anime) ;;
+        movies) recent=movie ;;
+        *)
+            printf 'Unknown recent category: %s\n' "$recent" >&2
+            exit 2
+            ;;
+    esac
+    if [ "$recent" = "anime" ] && [ "$provider" = "auto" ]; then
+        anime="true"
+        provider="anime"
+    fi
     [ "$trending" = "1" ] && choose_from_trending_or_recent "home" "trending-movies"
     [ "$recent" = "movie" ] && choose_from_trending_or_recent "movie" ""
     [ "$recent" = "tv" ] && choose_from_trending_or_recent "tv-show" ""
+    [ "$recent" = "anime" ] && choose_from_trending_or_recent "anime" ""
+    if [ -z "$query" ] && [ -z "$response" ] && [ "$anime" != "true" ] && [ "$provider" = "auto" ] && [ "$explicit_provider" != "true" ] && [ "$json_output" != "true" ]; then
+        interactive_catalog="true"
+    fi
 
     main
 

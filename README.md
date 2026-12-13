@@ -1,6 +1,6 @@
 # mmm lobster
 
-Search for a movie or TV show from your terminal, choose a result, and play it with mpv. Series open a season and episode picker. Lobster also supports downloads, subtitles, and optional watch history.
+Search for a movie, TV show, or anime from your terminal, choose a result, and play it with mpv. Series open a season and episode picker, and anime supports switching between Sub and Dub audio. Lobster also supports downloads, subtitles, and optional watch history.
 
 ## Install
 
@@ -36,17 +36,24 @@ Windows also installs `update.ps1` next to `uninstall.ps1`. If you chose a custo
 
 ```sh
 lobster "The General"
+lobster --anime "Cowboy Bebop"
+lobster --anime --dub "Cowboy Bebop"
 lobster --recent tv
+lobster --recent anime
 lobster --trending
 lobster --provider archive --json "Night of the Living Dead"
 lobster --download "./My Movies" --no-subs "The General"
 ```
 
-Use the arrow keys and Enter to choose a title. Shift+Left goes back in the catalog, season, and episode menus. After an episode, choose **Next episode**, **Replay episode**, **Search**, or **Exit**. For an interactive search prompt, run `lobster` with no arguments.
+Use the arrow keys and Enter to choose a title. Shift+Left goes back in the catalog, season/audio, and episode menus. After an episode, choose **Next episode**, **Replay episode**, **Switch to Dub** / **Switch to Sub** (for anime), **Search**, or **Exit**. For an interactive category and search prompt, run `lobster` with no arguments.
 
 | Option | Effect |
 | --- | --- |
-| `-p, --provider NAME` | Select a provider. The default is `auto`. |
+| `-a, --anime` | Search and watch anime with switchable Sub and Dub audio. |
+| `--sub` / `--dub` | Choose Japanese audio with subtitles (`--sub`, default) or English dubbed audio (`--dub`) for anime. |
+| `-p, --provider NAME` | Select a provider (`auto`, `cineruv`, `archive`, `vidsrc`, `anime`, or `miruro`). The default is `auto`. |
+| `-r, --recent [movies\|tv\|anime]` | Browse recent movies, TV shows, or anime. |
+| `-t, --trending` | Browse popular movies and shows, or trending anime with `--anime`. |
 | `-q, --quality HEIGHT` | Prefer a video height, such as `720`, when the provider offers variants. |
 | `-l, --language NAME` / `-n, --no-subs` | Choose a subtitle language, or turn off external subtitles. |
 | `-j, --json` | Print the selected provider's source and subtitle metadata to standard output. |
@@ -63,16 +70,19 @@ Use the arrow keys and Enter to choose a title. Shift+Left goes back in the cata
 
 The default `auto` search combines Internet Archive films and classic TV with the Cinemeta movie and series catalog. For a Cinemeta title, Lobster checks Cineruv for a stream matching the film or episode and tests a media segment before passing it to your player. If native streaming is unavailable, Lobster can offer to open VidSrc in your browser.
 
-Choose `--provider archive` for direct media files, `--provider cineruv` for native HLS, or `--provider vidsrc` for the browser player. Direct sources support local players, FFmpeg downloads, quality selection, and subtitles when supplied by the provider. When Cineruv supplies no captions, Lobster can look them up through the OpenSubtitles add-on. Browser entries expose a standalone `browser_url` and an iframe `embed_url` in JSON. The legacy `Vidcloud` and `UpCloud` options support compatible FlixHQ hosts configured with `base`.
+For anime, use `--anime` (or `--provider anime` / `--provider miruro`, or pick **Anime** from the interactive menu). Anime uses Miruro and lists available Sub and Dub episode counts per title. When both tracks are available, you can choose **Sub** or **Dub** before playback, pass `--sub` or `--dub` on the command line, or switch mid-episode from the post-playback menu while keeping your timestamp.
+
+Choose `--provider archive` for direct media files, `--provider cineruv` for native HLS, `--provider anime` for Miruro anime, or `--provider vidsrc` for the browser player. Direct sources support local players, FFmpeg downloads, quality selection, and subtitles when supplied by the provider. When Cineruv supplies no captions, Lobster can look them up through the OpenSubtitles add-on. Browser entries expose a standalone `browser_url` and an iframe `embed_url` in JSON. The legacy `Vidcloud` and `UpCloud` options support compatible FlixHQ hosts configured with `base`.
 
 ### Configuration and history
 
-Run `lobster --edit` to edit `~/.config/lobster/lobster_config.sh` (or `$XDG_CONFIG_HOME/lobster/lobster_config.sh`). On Windows this is the Git Bash home directory. These settings enable watch history and select English subtitles.
+Run `lobster --edit` to edit `~/.config/lobster/lobster_config.sh` (or `$XDG_CONFIG_HOME/lobster/lobster_config.sh`). On Windows this is the Git Bash home directory. These settings enable watch history, select English subtitles, and set the default anime audio preference.
 
 ```sh
 history=true
 player=mpv
 subs_language=english
+anime_mode=sub
 ```
 
 With history enabled, quitting mpv partway through a video saves your place. Reaching the end or passing 90% completes a film or advances a series. Lobster reads existing tab-separated history under `~/.local/share/lobster/lobster_history.txt`, or the corresponding `XDG_DATA_HOME`. Use `lobster --continue` to pick up where you left off.

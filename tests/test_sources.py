@@ -80,6 +80,104 @@ class SourcesTest(unittest.TestCase):
             src.main(["seasons", ".", "tt123", ""])
         self.assertEqual(output.getvalue().splitlines(), ["Season 1\t1", "Specials\t0"])
 
+    def test_devalue_decoding_and_miruro_catalog(self):
+        pool = [{"items": 1}, [2, 8], {"id": 3, "title": 4, "format": 5, "episode_counts": 6, "season_year": 7},
+                "abc_123", {"english": 9, "romaji": 9}, "TV", {"sub": 10, "dub": 11}, 1998,
+                {"id": 12, "title": 13, "format": 14, "episode_counts": 15, "season_year": 16},
+                "Cowboy Bebop", 26, 26, "mov_456", {"english": 17}, "MOVIE", {"sub": 18, "dub": 18}, 2001,
+                "Spirited Away", 1]
+        decoded = src.decode_devalue(pool)
+        rows = src.miruro_catalog_rows(decoded["items"])
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0][1:4], ("mr-abc_123", "tv", "Cowboy Bebop [anime · 1998 · sub 26 / dub 26 · Miruro]"))
+        self.assertEqual(rows[1][1:4], ("mr-mov_456", "movie", "Spirited Away [anime movie · 2001 · sub / dub · Miruro]"))
+
+    def test_miruro_tracks_order_and_dub_episode_cap(self):
+        payload = {
+            "media": {"episodeCounts": {"sub": 3, "dub": 2}},
+            "episodesData": {"episodes": [
+                {"number": 1, "title": "First"},
+                {"number": 2, "title": "Second"},
+                {"number": 3, "title": "Third"},
+            ]},
+            "sourcesData": {"tracks": [{"track": "ssub", "providers": [{}]}, {"track": "dub", "providers": [{}]}]},
+        }
+        with patch.object(src, "miruro_load", return_value=payload):
+            with redirect_stdout(io.StringIO()) as out_sub:
+                src.main(["seasons", ".", "mr-show1", "sub"])
+            self.assertEqual(out_sub.getvalue().splitlines(), ["Sub (3 episodes)\tsub", "Dub (2 episodes)\tdub"])
+            with redirect_stdout(io.StringIO()) as out_dub:
+                src.main(["seasons", ".", "mr-show1", "dub"])
+            self.assertEqual(out_dub.getvalue().splitlines(), ["Dub (2 episodes)\tdub", "Sub (3 episodes)\tsub"])
+            with redirect_stdout(io.StringIO()) as eps_dub:
+                src.main(["episodes", ".", "mr-show1", "dub"])
+            self.assertEqual(eps_dub.getvalue().splitlines(), ["1. First\t1", "2. Second\t2"])
+
+    def test_miruro_resolve_sub_dub_and_missing_track(self):
+        payload = {
+            "sourcesData": {"tracks": [
+                {"track": "ssub", "providers": [{"provider": "sun", "subtitles": [
+                    {"language": "en", "label": "English (Forced)", "file": "https://cdn.example/forced.vtt", "default": False},
+                    {"language": "en", "label": "English", "file": "https://cdn.example/full.vtt", "default": True},
+                ], "servers": [{"server": "s1", "headers": {"Referer": "https://ref.example/", "Origin": "https://ref.example"},
+                                "streams": [{"url": "https://cdn.example/sub.m3u8", "format": "hls"}]}]}]},
+                {"track": "dub", "providers": [{"provider": "sun", "subtitles": [], "servers": [
+                    {"server": "s2", "headers": {"Referer": "https://ref.example/"},
+                     "streams": [{"url": "https://cdn.example/dub.m3u8", "format": "hls"}]}]}]},
+            ]}
+        }
+        with patch.object(src, "miruro_load", return_value=payload), \
+             patch.object(src, "verified_anime_hls", side_effect=lambda u, *_: (u, "", 1080)):
+            sub_res = src.miruro_result("mr-show1", "tv", "sub", "1", "1080", ".")
+            dub_res = src.miruro_result("mr-show1", "tv", "dub", "1", "1080", ".")
+        self.assertEqual(sub_res["audio"], "sub")
+        self.assertEqual(sub_res["sources"][0]["file"], "https://cdn.example/sub.m3u8")
+        self.assertEqual(sub_res["tracks"][0]["file"], "https://cdn.example/full.vtt")
+        self.assertEqual(dub_res["audio"], "dub")
+        self.assertEqual(dub_res["sources"][0]["file"], "https://cdn.example/dub.m3u8")
+        self.assertEqual(dub_res["origin"], "https://ref.example")
+
+        sub_only = {"sourcesData": {"tracks": [{"track": "ssub", "providers": [{"provider": "sun", "servers": []}]}]}}
+        with patch.object(src, "miruro_load", return_value=sub_only):
+            with self.assertRaisesRegex(ValueError, r"no dub stream for episode 5 \(available: sub\)"):
+                src.miruro_result("mr-show1", "tv", "dub", "5", "1080", ".")
+
+    def test_miruro_multiaudio_hls_picks_requested_language(self):
+        master = (
+            "#EXTM3U\n"
+            '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",NAME="Japanese",DEFAULT=YES,LANGUAGE="ja",URI="audio/ja/index.m3u8"\n'
+            '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",NAME="English",DEFAULT=NO,LANGUAGE="en",URI="audio/en/index.m3u8"\n'
+            "#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080\n1080.m3u8\n"
+        )
+        media = "#EXTM3U\n#EXTINF:4.0,\nseg0.ts\n#EXT-X-ENDLIST"
+        root = "https://cdn.example/anime/"
+        with patch.object(src, "fetch", side_effect=[master, media, media]), patch.object(src, "video_probe", return_value=True):
+            video, audio, height = src.verified_anime_hls(root + "master.m3u8", 1080, {}, "en")
+        self.assertEqual((video, audio, height), (root + "1080.m3u8", root + "audio/en/index.m3u8", 1080))
+        ja_only = master.replace('LANGUAGE="en"', 'LANGUAGE="de"').replace('NAME="English"', 'NAME="German"')
+        with patch.object(src, "fetch", return_value=ja_only):
+            self.assertIsNone(src.verified_anime_hls(root + "master.m3u8", 1080, {}, "en"))
+
+    def test_playback_outputs_origin_audio_file_and_language_code_match(self):
+        payload = {
+            "provider": "Miruro",
+            "referer": "https://ref.example/",
+            "origin": "https://ref.example",
+            "audio_file": "https://cdn.example/audio/en.m3u8",
+            "sources": [{"file": "https://cdn.example/video.m3u8"}],
+            "tracks": [{"file": "https://cdn.example/es.vtt", "label": "Español", "language": "es"}],
+        }
+        with patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), redirect_stdout(io.StringIO()) as out:
+            src.main(["playback", ".", "spanish", "false", "1080"])
+        self.assertEqual(out.getvalue().splitlines(), [
+            "https://cdn.example/video.m3u8",
+            "",
+            "https://ref.example/",
+            "https://ref.example",
+            "https://cdn.example/audio/en.m3u8",
+            "https://cdn.example/es.vtt",
+        ])
+
 
 if __name__ == "__main__":
     unittest.main()
