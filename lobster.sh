@@ -966,22 +966,33 @@ EOF
         partial_dir=$(mktemp -d "$download_dir/.lobster.XXXXXXXX") || return 1
         video_input=$1
         ext_picky=""
-        if ffmpeg -hide_banner -h demuxer=hls 2>/dev/null | grep -q 'extension_picky'; then
-            ext_picky="true"
-        fi
+        case "$video_input:$audio_file" in
+            *m3u8*)
+                if ffmpeg -hide_banner -h demuxer=hls 2>/dev/null | grep -q 'extension_picky'; then
+                    ext_picky="true"
+                fi
+                ;;
+            *) ;;
+        esac
         origin_header=""
         if [ -n "$origin" ]; then
             cr=$(printf '\r')
             origin_header="Origin: ${origin}${cr}${nl}"
         fi
         set -- ffmpeg -nostdin -v error -stats
-        [ "$ext_picky" != "true" ] || set -- "$@" -extension_picky 0
+        case "$video_input" in
+            *m3u8*) [ "$ext_picky" != "true" ] || set -- "$@" -extension_picky 0 ;;
+            *) ;;
+        esac
         [ -z "$referer" ] || set -- "$@" -referer "$referer"
         [ -z "$origin_header" ] || set -- "$@" -headers "$origin_header"
         set -- "$@" -i "$video_input"
         sub_start=1
         if [ -n "$audio_file" ]; then
-            [ "$ext_picky" != "true" ] || set -- "$@" -extension_picky 0
+            case "$audio_file" in
+                *m3u8*) [ "$ext_picky" != "true" ] || set -- "$@" -extension_picky 0 ;;
+                *) ;;
+            esac
             [ -z "$referer" ] || set -- "$@" -referer "$referer"
             [ -z "$origin_header" ] || set -- "$@" -headers "$origin_header"
             set -- "$@" -i "$audio_file"
