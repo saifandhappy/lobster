@@ -86,7 +86,7 @@ script_dir=$(CDPATH='' cd -P -- "$(dirname -- "$0")" && pwd) || exit 1
 config_file="${XDG_CONFIG_HOME:-$HOME/.config}/lobster/lobster_config.sh"
 lobster_editor=${VISUAL:-${EDITOR:-}}
 tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/lobster.XXXXXXXX") || exit 1
-images_cache_dir="$tmp_dir/images"
+images_cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/lobster-images" # persistent across runs (optimization review #8)
 partial_dir=''
 presence_pid=''
 previous_media_id=''
@@ -129,7 +129,7 @@ send_notification() {
 }
 
 ### HTML Decoding ###
-command -v "hxunent" >/dev/null 2>&1 && hxunent="hxunent" || hxunent="tee /dev/null" # use hxunent if installed, else do nothing
+command -v "hxunent" >/dev/null 2>&1 && hxunent="hxunent" || hxunent="cat" # use hxunent if installed, else do nothing
 
 sed='sed'
 ueberzugpp_tmp_dir=${TMPDIR:-/tmp}
@@ -171,6 +171,9 @@ configuration() {
     #shellcheck disable=1090
     [ -f "$config_file" ] && . "${config_file}" # source the user's config file
     [ -z "$base" ] && base="flixhq.to"
+    # Optional backup mirror, tried when $base fails (see #317). Must serve
+    # the same FlixHQ endpoints (/search/<query>, /ajax/v2/...).
+    [ -z "$base_fallback" ] && base_fallback=""
     [ -z "$player" ] && player="mpv"
     [ -z "$download_dir" ] && download_dir="$PWD"
     [ -z "$provider" ] && provider="auto"
@@ -324,9 +327,35 @@ configuration() {
         shift
         "$lobster_python" "$script_dir/lobster_sources.py" "$operation" "$tmp_dir" "$@"
     }
+    # Fetch a path from $base, falling back to $base_fallback (#317).
+    # The working host is remembered in $tmp_dir/base_host so later ajax
+    # calls go straight to the mirror that answered (sticky fallback,
+    # optimization review #5); needed because callers run in subshells.
+    fetch_base() {
+        _fetch_path=$1
+        _fetch_hosts=""
+        if [ -s "$tmp_dir/base_host" ]; then
+            _fetch_hosts=$(cat "$tmp_dir/base_host")
+        fi
+        for _fetch_host in "$base" "$base_fallback"; do
+            [ -n "$_fetch_host" ] || continue
+            case " $_fetch_hosts " in *" $_fetch_host "*) ;; *) _fetch_hosts="$_fetch_hosts $_fetch_host" ;; esac
+        done
+        for _fetch_host in $_fetch_hosts; do
+            if curl -qfsSL --compressed --connect-timeout 5 --max-time 16 \
+                -o "$tmp_dir/fetch.out" "https://$_fetch_host/$_fetch_path" 2>/dev/null; then
+                printf '%s' "$_fetch_host" >"$tmp_dir/base_host"
+                cat "$tmp_dir/fetch.out"
+                return 0
+            fi
+        done
+        printf 'lobster: could not reach %s (tried:%s). The mirror may be down; set base/base_fallback in %s\n' \
+            "$base" "$_fetch_hosts" "$config_file" >&2
+        return 1
+    }
     legacy_search() {
-        response=$(curl -qfsSL --connect-timeout 5 --max-time 16 "https://${base}/search/$1" | $sed ':a;N;$!ba;s/\n//g;s/class="flw-item"/\n/g' |
-            $sed -nE "s@.*img data-src=\"([^\"]*)\".*<a href=\"/((tv|movie)/watch-[^\"]*-([0-9]*))\".*title=\"([^\"]*)\".*class=\"fdi-item\">([^<]*)</span>.*@\1\t\4\t\3\t\5 [\6]\t\2@p")
+        response=$(fetch_base "search/$1" | $sed ':a;N;$!ba;s/\n//g;s/class="flw-item"/\n/g' |
+            $sed -nE "s@.*img data-src=\"([^\"]*)\".*<a href=\"/((tv|movie)/watch-[^\"]*-([0-9]*))\".*title=\"([^\"]*)\".*class=\"fdi-item\">([^<]*)</span>.*@\1\t\4\t\3\t\5 [\6]\t\2@p" | $hxunent)
     }
     search() {
         case "$provider" in
@@ -458,14 +487,14 @@ configuration() {
         case "$media_id" in
             mr-*) source_tool seasons "$media_id" "$anime_mode" ;;
             tt* | ia-*) source_tool seasons "$media_id" "" ;;
-            *) curl -qfsSL --connect-timeout 5 --max-time 16 "https://$base/ajax/v2/tv/seasons/$media_id" |
+            *) fetch_base "ajax/v2/tv/seasons/$media_id" |
                 $sed -nE 's@.*href=".*-([0-9]*)">(.*)</a>@\2\t\1@p' ;;
         esac
     }
     episode_rows() {
         case "$media_id" in
             mr-* | tt* | ia-*) source_tool episodes "$media_id" "$season_id" ;;
-            *) curl -qfsSL --connect-timeout 5 --max-time 16 "https://$base/ajax/v2/season/episodes/$season_id" |
+            *) fetch_base "ajax/v2/season/episodes/$season_id" |
                 $sed ':a;N;$!ba;s/\n//g;s/class="nav-item"/\n/g' |
                 $sed -nE 's@.*data-id="([0-9]*)".*title="([^"]*)">.*@\2\t\1@p' | $hxunent ;;
         esac
@@ -669,16 +698,16 @@ EOF
     legacy_resolve() {
         case "$provider" in upcloud) server=UpCloud ;; *) server=Vidcloud ;; esac
         if [ "$media_type" = movie ]; then
-            page=$(curl -qfsSL --connect-timeout 5 --max-time 16 "https://$base/ajax/movie/episodes/$media_id") || return 1
+            page=$(fetch_base "ajax/movie/episodes/$media_id") || return 1
             episode_id=$(printf '%s\n' "$page" | $sed ':a;N;$!ba;s/\n//g;s/class="nav-item"/\n/g' |
                 $sed -nE "s@.*href=\"[^\"]*\.([0-9]+)\"[[:space:]]*title=\"$server\".*@\1@p" | head -n 1)
         elif [ -n "$data_id" ]; then
-            page=$(curl -qfsSL --connect-timeout 5 --max-time 16 "https://$base/ajax/v2/episode/servers/$data_id") || return 1
+            page=$(fetch_base "ajax/v2/episode/servers/$data_id") || return 1
             episode_id=$(printf '%s\n' "$page" | $sed ':a;N;$!ba;s/\n//g;s/class="nav-item"/\n/g' |
                 $sed -nE "s@.*data-id=\"([0-9]+)\".*title=\"$server\".*@\1@p" | head -n 1)
         fi
         [ -n "$episode_id" ] || return 1
-        embed_link=$(curl -qfsSL --connect-timeout 5 --max-time 16 "https://$base/ajax/episode/sources/$episode_id" |
+        embed_link=$(fetch_base "ajax/episode/sources/$episode_id" |
             source_tool legacy-link) || return 1
         body=$(source_tool legacy-request "$embed_link" "$api_media_id") || return 1
         for resolver in "$API_URL" "$API_FALLBACK_URL"; do
@@ -1036,10 +1065,10 @@ EOF
         path=$1
         section=$2
         if [ "$path" = "home" ]; then
-            response=$(curl -qfsSL --connect-timeout 5 --max-time 16 "https://${base}/${path}" | $sed -n "/id=\"${section}\"/,/class=\"block_area block_area_home section-id-02\"/p" | $sed ':a;N;$!ba;s/\n//g;s/class="flw-item"/\n/g' |
+            response=$(fetch_base "${path}" | $sed -n "/id=\"${section}\"/,/class=\"block_area block_area_home section-id-02\"/p" | $sed ':a;N;$!ba;s/\n//g;s/class="flw-item"/\n/g' |
                 $sed -nE "s@.*img data-src=\"([^\"]*)\".*<a href=\".*/((tv|movie)/watch-[^\"]*-([0-9]*))\".*title=\"([^\"]*)\".*class=\"fdi-item\">([^<]*)</span>.*@\1\t\4\t\3\t\5 [\6]\t\2@p" | $hxunent)
         else
-            response=$(curl -qfsSL --connect-timeout 5 --max-time 16 "https://${base}/${path}" | $sed ':a;N;$!ba;s/\n//g;s/class="flw-item"/\n/g' |
+            response=$(fetch_base "${path}" | $sed ':a;N;$!ba;s/\n//g;s/class="flw-item"/\n/g' |
                 $sed -nE "s@.*img data-src=\"([^\"]*)\".*<a href=\".*/((tv|movie)/watch-[^\"]*-([0-9]*))\".*title=\"([^\"]*)\".*class=\"fdi-item\">([^<]*)</span>.*@\1\t\4\t\3\t\5 [\6]\t\2@p" | $hxunent)
         fi
     }
@@ -1129,7 +1158,7 @@ EOF
                     return
                     ;;
                 "Search")
-                    rm -f "$images_cache_dir"/*
+                    : # keep cached posters across searches (optimization review #8)
                     query=""
                     response=""
                     season_id=""
