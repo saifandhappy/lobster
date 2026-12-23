@@ -28,12 +28,20 @@ try {
     $program = Join-Path $source 'lobster.sh'
     [IO.File]::WriteAllText($program, @'
 #!/bin/sh
+if [ "$1" = --version ]; then echo "Lobster Version: fixture"; exit; fi
 test -f "$LOBSTER_WINDOWS_UPDATE" || exit 1
 "$LOBSTER_PYTHON" -c 'import sys; sys.exit(sys.version_info < (3,8))' || exit 2
 test "$1" = '--json' && test "$2" = 'Laurel & Hardy' && test "$#" -eq 2 || exit 3
 exit 17
 '@, $utf8)
     Run-Script (Join-Path $source 'install.ps1') @('-InstallDir',$install,'-NoPath','-SkipDependencies')
+    $marker = Join-Path $install '.mmm-lobster.json'
+    $legacy = [IO.File]::ReadAllText($marker).Replace('saifandhappy/lobster','misterrre/lobster')
+    [IO.File]::WriteAllText($marker, $legacy, $utf8)
+    Run-Script (Join-Path $source 'install.ps1') @('-InstallDir',$install,'-NoPath','-SkipDependencies')
+    if ((Get-Content -LiteralPath $marker -Raw | ConvertFrom-Json).product -cne 'saifandhappy/lobster') {
+        throw 'Legacy migration failed.'
+    }
     $original = Current-Release
     & (Join-Path $install 'lobster.cmd') --json 'Laurel & Hardy'
     if ($LASTEXITCODE -ne 17) { throw "The Windows launcher returned $LASTEXITCODE." }
@@ -45,6 +53,15 @@ exit 17
     Run-Script $update @('-SourceDirectory',$source)
     $second = Current-Release
     if ($second -eq $original) { throw 'An updated script was not activated.' }
+    Run-Script $update @('-Rollback')
+    if ([IO.File]::ReadAllText((Join-Path (Join-Path $install (Current-Release)) 'lobster.sh')) -match 'second release') {
+        throw 'Rollback did not restore the previous script.'
+    }
+    Run-Script $update @('-SourceDirectory',$source)
+    $second = Current-Release
+    [IO.File]::WriteAllText((Join-Path $source 'lobster_runtime.py'), 'invalid syntax', $utf8)
+    Run-Script $update @('-SourceDirectory',$source) $false
+    if ((Current-Release) -ne $second) { throw 'Bad Python was activated.' }
     Remove-Item -LiteralPath (Join-Path $source 'lobster_runtime.py')
     Run-Script $update @('-SourceDirectory',$source) $false
     if ((Current-Release) -ne $second) { throw 'A failed update changed the active release.' }
@@ -55,6 +72,12 @@ exit 17
     foreach ($file in @('lobster.sh','lobster_sources.py','lobster_runtime.py','lobster-progress.lua')) {
         Copy-Item -LiteralPath (Join-Path $repo $file) -Destination $source -Force
     }
+    [void][IO.Directory]::CreateDirectory((Join-Path $source 'scripts'))
+    foreach ($file in @('.gitattributes','install.sh','update.sh','uninstall.sh','scripts/lifecycle.py')) {
+        Copy-Item -LiteralPath (Join-Path $repo $file) -Destination (Join-Path $source $file)
+    }
+    & python.exe (Join-Path $repo 'scripts/manifest.py') $source
+    if ($LASTEXITCODE) { throw 'Could not prepare test checksums.' }
     & git.exe -C $source init -q -b main
     & git.exe -C $source add .
     & git.exe -C $source -c user.email=test@example.invalid -c user.name=LobsterTest commit -qm fixture
@@ -64,6 +87,9 @@ exit 17
     $env:GIT_CONFIG_COUNT = 1
     $env:GIT_CONFIG_KEY_0 = "url.$fixtureUrl.insteadOf"
     $env:GIT_CONFIG_VALUE_0 = 'https://github.com/saifandhappy/lobster.git'
+    $env:LOBSTER_MANIFEST_SHA256 = 'wrong'
+    Run-Script $update @() $false
+    $env:LOBSTER_MANIFEST_SHA256 = (Get-FileHash -LiteralPath (Join-Path $source 'release.sha256')).Hash
     & (Join-Path $install 'lobster.cmd') --update
     if ($LASTEXITCODE) { throw 'Updating through the normal CLI failed.' }
     & (Join-Path $install 'lobster.cmd') --version

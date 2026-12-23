@@ -11,11 +11,13 @@ src="$tmp/lobster-main"
 mkdir -p "$src/scripts" "$tmp/standalone" "$tmp/tools" "$LOBSTER_PREFIX/bin"
 cp "$repo/install.sh" "$repo/update.sh" "$repo/uninstall.sh" "$src/"
 cp "$repo/scripts/lifecycle.py" "$src/scripts/"
+cp "$repo"/*.ps1 "$src/"
 for name in lobster_sources.py lobster_runtime.py lobster-progress.lua; do
-    touch "$src/$name"
+    printf '\n' >"$src/$name"
 done
 cat >"$src/lobster.sh" <<'EOF'
-if [ "${1:-}" = hold ]; then
+if [ "$1" = --version ]; then echo "Lobster Version: one"; exit; fi
+if [ "$1" = hold ]; then
     exec 3>&1 4>&2
     touch "$LOBSTER_PREFIX/ready"
     count=0
@@ -39,8 +41,12 @@ EOF
 chmod +x "$tmp/tools/curl"
 PATH="$tmp/tools:$LOBSTER_PREFIX/bin:$PATH"
 export PATH
+snapshot() {
+    python3 "$repo/scripts/manifest.py" "$src"
+    tar -czf "$LOBSTER_TEST_ARCHIVE" -C "$tmp" lobster-main
+}
 cp "$repo/install.sh" "$tmp/standalone/"
-tar -czf "$LOBSTER_TEST_ARCHIVE" -C "$tmp" lobster-main
+snapshot
 
 touch "$LOBSTER_PREFIX/bin/lobster"
 if sh "$tmp/standalone/install.sh" --skip-deps; then exit 1; fi
@@ -49,7 +55,22 @@ rm "$LOBSTER_PREFIX/bin/lobster"
 sh "$tmp/standalone/install.sh" --skip-deps
 output=$(lobster 'sample title')
 test "$output" = 'release one: sample title'
-test -f "$LOBSTER_PREFIX/lib/lobster/current/lobster-progress.lua"
+app="$LOBSTER_PREFIX/lib/lobster"
+test -f "$app/current/lobster-progress.lua"
+# An old 5.0 install has the former owner on both the app and release.
+for marker in "$app/.owner" "$app/current/.owner"; do
+    printf 'misterrre/lobster installer v1\n' >"$marker"
+done
+sh "$repo/install.sh" --skip-deps
+actual=$(cat "$app/.owner")
+test "$actual" = 'saifandhappy/lobster installer v1'
+actual=$(lobster --version)
+expected=$(sh "$repo/lobster.sh" --version)
+test "$actual" = "$expected"
+lobster-update --rollback
+actual=$(lobster --version)
+test "$actual" = 'Lobster Version: one'
+
 touch "$LOBSTER_PREFIX/lib/lobster/current/user-notes"
 lobster hold &
 session=$!
@@ -60,12 +81,42 @@ while [ ! -f "$LOBSTER_PREFIX/ready" ] && [ "$count" -lt 100 ]; do
 done
 test -f "$LOBSTER_PREFIX/ready"
 
-printf '%s\n' 'printf "%s\n" "release two: $*"' >"$src/lobster.sh"
-tar -czf "$LOBSTER_TEST_ARCHIVE" -C "$tmp" lobster-main
+cat >"$src/lobster.sh" <<'EOF'
+if [ "$1" = --version ]; then echo "Lobster Version: two"; exit; fi
+printf "%s\n" "release two: $*"
+EOF
+snapshot
 sh "$repo/update.sh" --skip-deps
 output=$(lobster movie)
 test "$output" = 'release two: movie'
+lobster --update --rollback
+actual=$(lobster movie)
+test "$actual" = 'release one: movie'
 lobster --update --skip-deps
+before=$(readlink "$app/current")
+if LOBSTER_MANIFEST_SHA256=wrong lobster-update --skip-deps; then exit 1; fi
+echo '# tampered after checksums' >>"$src/lobster.sh"
+tar -czf "$LOBSTER_TEST_ARCHIVE" -C "$tmp" lobster-main
+if lobster-update --skip-deps; then exit 1; fi
+actual=$(readlink "$app/current")
+test "$actual" = "$before"
+for bad in syntax runtime helper; do
+    case $bad in
+        syntax) echo 'if then' >"$src/lobster.sh" ;;
+        runtime) echo 'exit 1' >"$src/lobster.sh" ;;
+        helper)
+            cp "$repo/lobster.sh" "$src/"
+            echo 'invalid syntax' >"$src/lobster_runtime.py"
+            ;;
+        *) exit 1 ;;
+    esac
+    snapshot
+    if lobster-update --skip-deps; then exit 1; fi
+    actual=$(readlink "$app/current")
+    test "$actual" = "$before"
+    actual=$(lobster movie)
+    test "$actual" = 'release two: movie'
+done
 if lobster-uninstall; then exit 1; fi
 touch "$LOBSTER_PREFIX/finish"
 wait "$session"

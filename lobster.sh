@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
 
-LOBSTER_VERSION="5.1.0"
+LOBSTER_VERSION="5.1.1"
 
 ### Help Function ###
 usage() {
@@ -766,8 +766,8 @@ EOF
 
     check_history() {
         [ "$history" = "true" ] && [ -s "$histfile" ] || return 0
-        resume_from=$(awk -F '\t' -v id="$media_id" -v type="$media_type" -v ep="$data_id" \
-            '$3 == id && $4 == type && (type == "movie" || $9 == ep) { print $2; exit }' "$histfile")
+        resume_from=$(awk -F '\t' -v id="$media_id" -v type="$media_type" -v ep="$data_id" -v season="$season_id" \
+            '$3 == id && $4 == type && (type == "movie" || ($9 == ep && ($5 == season || id ~ /^mr-/))) { print $2; exit }' "$histfile")
         [ -z "$resume_from" ] || send_notification "Resuming from $resume_from"
     }
     history_write() {
@@ -828,8 +828,14 @@ EOF
         fi
         # Saved FlixHQ IDs predate the new catalogs. Let the viewer match the
         # title and episode, then carry their time into the selected source.
+        # Never contact a different service when the selected provider excludes this ID.
         case "$provider:$media_id" in
-            vidcloud:* | upcloud:* | *:ia-* | *:tt* | *:mr-*) ;;
+            auto:ia-* | auto:tt* | auto:mr-* | archive:ia-* | cineruv:tt* | vidsrc:tt* | anime:mr-* | miruro:mr-*) ;;
+            *:ia-* | *:tt* | *:mr-*)
+                printf 'Saved title is unavailable with provider %s. Search again or use --provider auto.\n' "$provider" >&2
+                exit 1
+                ;;
+            vidcloud:* | upcloud:*) ;;
             *)
                 previous_media_id=$media_id
                 if [ "$media_type" = tv ]; then previous_episode="$season_title, $episode_title"; fi
@@ -863,9 +869,7 @@ EOF
             season_title=$(anime_track_label "$season_id")
         fi
         keep_running=true
-        STATE=PLAY
-        loop
-        main
+        main PLAY
     }
 
     ### Video Playback ###
@@ -977,9 +981,13 @@ EOF
     update_script() {
         if [ -n "$LOBSTER_WINDOWS_UPDATE" ]; then
             updater=$(cygpath -w "$LOBSTER_WINDOWS_UPDATE") || exit 1
-            powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$updater"
+            if [ "$1" = --rollback ]; then
+                powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$updater" -Rollback
+            else
+                powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$updater"
+            fi
         else
-            sh "$script_dir/update.sh"
+            sh "$script_dir/update.sh" "$@"
         fi
         exit "$?"
     }
@@ -1179,7 +1187,7 @@ EOF
         done
     }
     main() {
-        STATE="SEARCH"
+        STATE=${1:-SEARCH}
         while :; do
             case "$STATE" in
                 SEARCH) choose_search ;;
@@ -1206,6 +1214,7 @@ EOF
                 ;;
             -a | --anime)
                 anime="true"
+                if [ "$explicit_provider" != true ]; then provider=anime; fi
                 shift
                 ;;
             -c | --continue)
@@ -1286,7 +1295,7 @@ EOF
                 shift
                 ;;
             -t | --trending) trending="1" && shift ;;
-            -u | -U | --update) update_script ;;
+            -u | -U | --update) shift && update_script "$@" ;;
             -v | -V | --version)
                 printf 'Lobster Version: %s\n' "$LOBSTER_VERSION"
                 exit 0
@@ -1331,7 +1340,7 @@ EOF
         "$lobster_python" "$script_dir/lobster_runtime.py" history "$histfile" '' all
         exit "$?"
     fi
-    dep_ch awk grep "$sed" curl
+    dep_ch awk grep curl
     if [ "$use_external_menu" = true ]; then dep_ch rofi; else dep_ch fzf; fi
     if [ "$json_output" != true ]; then
         if [ "$download" = true ]; then
@@ -1355,19 +1364,24 @@ EOF
             exit 2
             ;;
     esac
-    if [ "$anime_mode_explicit" = "true" ] && [ "$explicit_provider" != "true" ] && [ "$from_history" != "true" ]; then
-        anime="true"
+    # A command-line category overrides a configured default. An explicit
+    # provider always wins. A bare --dub/--sub on resume only changes audio.
+    if [ "$explicit_provider" != true ] && {
+        [ "$recent" = anime ] || { [ "$anime_mode_explicit" = true ] && [ "$from_history" != true ]; }
+    }; then
+        provider=anime
     fi
+    if [ "$anime" = true ] && [ "$explicit_provider" != true ] && [ "$provider" = auto ]; then
+        provider=anime
+    fi
+    case "$provider" in
+        anime | miruro) anime=true ;;
+        *) anime=false ;;
+    esac
+    case "$provider" in vidcloud | upcloud) dep_ch "$sed" ;; *) : ;; esac
     if [ "$from_history" = true ]; then
         play_from_history
         exit "$?"
-    fi
-    [ -z "$provider" ] && provider="auto"
-    if [ "$anime" = "true" ] && [ "$explicit_provider" != "true" ] && [ "$provider" = "auto" ]; then
-        provider="anime"
-    fi
-    if [ "$provider" = "anime" ] || [ "$provider" = "miruro" ]; then
-        anime="true"
     fi
     case "$recent" in
         "") ;;
@@ -1385,9 +1399,9 @@ EOF
             exit 2
             ;;
     esac
-    if [ "$recent" = "anime" ] && [ "$provider" = "auto" ]; then
-        anime="true"
-        provider="anime"
+    if [ "$recent" = anime ] && [ "$anime" != true ] && [ "$provider" != auto ]; then
+        printf 'Cannot browse recent anime with provider %s.\n' "$provider" >&2
+        exit 2
     fi
     [ "$trending" = "1" ] && choose_from_trending_or_recent "home" "trending-movies"
     [ "$recent" = "movie" ] && choose_from_trending_or_recent "movie" ""

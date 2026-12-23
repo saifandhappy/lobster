@@ -10,9 +10,15 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import lobster_sources as src
+from scripts.manifest import manifest
 
 
 class SourcesTest(unittest.TestCase):
+    def test_release_manifest_current(self):
+        root = Path(__file__).resolve().parents[1]
+        self.assertEqual((root / "release.sha256").read_bytes(), manifest(root),
+                         "Refresh with python3 scripts/manifest.py")
+
     def test_archive_derivatives_share_an_episode(self):
         metadata = {"files": [
             {"name": "Show S01E02.mp4", "height": "1080"},
@@ -70,6 +76,31 @@ class SourcesTest(unittest.TestCase):
         with patch.object(src, "fetch", side_effect=ValueError("Network unavailable")):
             src.add_subtitles(result, "tt123", "movie", "", "")
         self.assertEqual(result["tracks"], [])
+
+    def test_bad_subtitle_data_is_optional(self):
+        for value in [None, [], {"subtitles": None}, {"subtitles": [None, {"lang": "en", "url": "https://["}]}]:
+            with self.subTest(value=value), patch.object(src, "fetch", return_value=json.dumps(value)):
+                result = {"sources": [{"file": "https://example.org/video"}], "tracks": []}
+                src.add_subtitles(result, "tt123", "movie", "", "")
+                self.assertEqual(result["tracks"], [])
+
+    def test_archive_subtitle_episode_boundary(self):
+        data = {"files": [{"name": name} for name in
+                          ("S01E1.mp4", "S01E10.mp4", "S01E1.en.srt", "S01E10.en.srt")]}
+        with patch.object(src, "cached_json", return_value=data), patch.object(src, "video_probe", return_value=True):
+            result = src.archive_result("ia-example", "tv", "s1e1", "720", ".")
+            self.assertEqual(len(result["tracks"]), 1)
+            self.assertTrue(result["tracks"][0]["file"].endswith("/S01E1.en.srt"))
+
+    def test_episode_counts_without_a_list(self):
+        with patch.object(src, "miruro_load", return_value={"media": {"episodeCounts": {"sub": 12, "dub": 5}}}):
+            episodes = src.available_episodes("mr-test", ".")
+            self.assertEqual({k: len(v) for k, v in episodes.items()}, {"sub": 12, "dub": 5})
+
+    def test_provider_mismatch_before_network(self):
+        with patch.object(src, "fetch") as fetch, self.assertRaisesRegex(ValueError, "incompatible"):
+            src.main(["resolve", ".", "tt123", "tv", "1", "1", "", "archive", "false", "false"])
+        fetch.assert_not_called()
 
     def test_cinemeta_specials_follow_numbered_seasons_and_future_episodes_are_hidden(self):
         data = {"meta": {"videos": [
