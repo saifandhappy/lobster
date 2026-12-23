@@ -68,7 +68,7 @@ class Archive(BaseHTTPRequestHandler):
 
 
 def executable(path, script):
-    path.write_text("#!/bin/sh\n" + script)
+    path.write_bytes(("#!/bin/sh\n" + script).encode())
     path.chmod(0o755)
 
 
@@ -78,10 +78,10 @@ def exercise(tmp, server):
     shutil.copytree(repo, source, ignore=shutil.ignore_patterns(".git", "__pycache__"))
     adapter = source / "lobster_sources.py"
     original = 'ARCHIVE = "https://archive.org"'
-    code = adapter.read_text()
+    code = adapter.read_text(encoding="utf-8")
     assert code.count(original) == 1
     base = f"http://127.0.0.1:{server.server_port}"
-    adapter.write_text(code.replace(original, f'ARCHIVE = "{base}"'))
+    adapter.write_text(code.replace(original, f'ARCHIVE = "{base}"'), encoding="utf-8")
 
     prefix, tools = tmp / "install prefix", tmp / "tools"
     tools.mkdir()
@@ -98,19 +98,31 @@ if os.getenv("TEST_QUIT_EARLY") == "1" then
 end
 """)
     executable(tools / "mpv", 'printf "%s\\n" "$@" >"$TEST_MPV_ARGS"\n'
-               f'exec {shlex.quote(real_mpv)} --no-config --vo=null --ao=null --no-terminal '
-               f'--speed="${{TEST_SPEED:-1}}" --script={shlex.quote(str(driver))} "$@"\n')
+               f'exec {shlex.quote(Path(real_mpv).as_posix())} --no-config --vo=null --ao=null --no-terminal '
+               f'--speed="${{TEST_SPEED:-1}}" --script={shlex.quote(driver.as_posix())} "$@"\n')
     config = tmp / "config/lobster"
     config.mkdir(parents=True)
-    (config / "lobster_config.sh").write_text("history=true\nprovider=archive\n")
-    env = dict(os.environ, LOBSTER_PREFIX=str(prefix), XDG_CONFIG_HOME=str(config.parent),
-               XDG_DATA_HOME=str(tmp / "data"), TMPDIR=str(tmp), TEST_MPV_ARGS=str(tmp / "mpv-args"),
+    setup = "history=true\nprovider=archive\n"
+    if os.name == "nt":
+        setup += 'PATH="$(cygpath -u "$LOBSTER_TEST_TOOLS"):$PATH"\n'
+        command = str(prefix / "lobster.cmd")
+        uninstall = str(prefix / "lobster-uninstall.cmd")
+        install = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                   "-File", str(source / "install.ps1"), "-InstallDir", str(prefix),
+                   "-SkipDependencies", "-NoPath"]
+    else:
+        command, uninstall = "lobster", "lobster-uninstall"
+        install = ["sh", str(source / "install.sh"), "--skip-deps"]
+    (config / "lobster_config.sh").write_bytes(setup.encode())
+    env = dict(os.environ, LOBSTER_PREFIX=str(prefix), XDG_CONFIG_HOME=config.parent.as_posix(),
+               XDG_DATA_HOME=(tmp / "data").as_posix(), TMPDIR=tmp.as_posix(),
+               LOBSTER_TEST_TOOLS=tools.as_posix(), TEST_MPV_ARGS=(tmp / "mpv-args").as_posix(),
                PATH=os.pathsep.join((str(tools), str(prefix / "bin"), os.environ["PATH"])))
-    subprocess.run(["sh", str(source / "install.sh"), "--skip-deps"], env=env, check=True, timeout=15)
+    subprocess.run(install, env=env, check=True, timeout=60)
 
     def lobster(*args, fails=False, **variables):
-        proc = subprocess.run(["lobster", *map(str, args)], env=dict(env, **variables),
-                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=25)
+        proc = subprocess.run([command, *(a.as_posix() if isinstance(a, Path) else str(a) for a in args)], env=dict(env, **variables),
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=40)
         assert (proc.returncode != 0) == fails, (args, proc.returncode, proc.stdout, proc.stderr)
         return proc.stdout
 
@@ -152,7 +164,7 @@ end
     assert "s1e2" in histfile.read_text().split("\t")
     lobster("--clear-history")
     assert not histfile.exists()
-    subprocess.run(["lobster-uninstall"], env=env, check=True, timeout=10)
+    subprocess.run([uninstall], env=env, check=True, timeout=10)
 
 
 def main():

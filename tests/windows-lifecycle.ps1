@@ -1,4 +1,5 @@
 #Requires -Version 5.1
+param([switch]$CheckDefaultInstall)
 $ErrorActionPreference = 'Stop'
 $repo = (Get-Item -LiteralPath $PSScriptRoot).Parent.FullName
 $parent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
@@ -101,6 +102,38 @@ exit 17
     Run-Script (Join-Path $repo 'uninstall.ps1') @('-InstallDir',$install)
     if (!(Test-Path -LiteralPath $keep) -or @(Get-ChildItem -LiteralPath $install -Force).Count -ne 1) {
         throw 'Uninstall did not leave exactly the unrelated user file.'
+    }
+    # The existing platform workflow uses this entry point. Run the full
+    # install only on a hosted disposable runner with package management.
+    $hosted = $env:RUNNER_ENVIRONMENT -eq 'github-hosted' -and $env:GITHUB_ACTIONS -eq 'true'
+    $canInstall = (Get-Command winget.exe -ErrorAction SilentlyContinue) -or (Get-Command scoop.cmd -ErrorAction SilentlyContinue)
+    if ($hosted -and !$canInstall -and !$CheckDefaultInstall) {
+        Write-Warning 'No package manager available. Skipping the default dependency install.'
+    }
+    if ($CheckDefaultInstall -or ($hosted -and $canInstall)) {
+        # Only for a disposable Windows runner. Exercise real package discovery,
+        # the persisted user PATH, and uninstall in a fresh process.
+        $clean = Join-Path $scratch 'fresh install'
+        $priorPath = $env:Path
+        $testPython = (Get-Command python.exe).Source
+        try {
+            Run-Script (Join-Path $repo 'install.ps1') @('-InstallDir',$clean)
+            $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' +
+                        [Environment]::GetEnvironmentVariable('Path','User')
+            $resolved = (Get-Command lobster.cmd -ErrorAction Stop).Source
+            if ($resolved -ne (Join-Path $clean 'lobster.cmd')) { throw 'Incorrect persistent PATH.' }
+            & $ps5 -NoProfile -Command 'lobster --version; exit $LASTEXITCODE'
+            if ($LASTEXITCODE) { throw 'Fresh shell launch failed.' }
+            $env:Path += ';' + $priorPath
+            & $testPython (Join-Path $repo 'tests/cli-playback.py')
+            if ($LASTEXITCODE) { throw 'Windows playback failed.' }
+        } finally {
+            $env:Path = $priorPath
+            Run-Script (Join-Path $repo 'uninstall.ps1') @('-InstallDir',$clean)
+        }
+        if (([Environment]::GetEnvironmentVariable('Path','User') -split ';') -contains $clean) {
+            throw 'Uninstall left the test command on PATH.'
+        }
     }
     Write-Host 'Windows lifecycle checks passed.'
 } finally {
