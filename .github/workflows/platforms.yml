@@ -1,7 +1,7 @@
 name: Platform tests
 on:
   push:
-    branches: [main, lobster-platform-tests]
+    branches: [main, lobster-platform-tests, fix/install-and-playback-reliability]
   pull_request:
   workflow_dispatch:
 
