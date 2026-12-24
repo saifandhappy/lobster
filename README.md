@@ -6,7 +6,7 @@ Search for a movie, TV show, or anime from your terminal, choose a result, and p
 
 ### Windows
 
-Open PowerShell and run the following commands. The installer uses WinGet for missing copies of Git for Windows, Python, fzf, mpv, and FFmpeg. If WinGet is unavailable, it can use an existing Scoop installation with the required packages available.
+Open PowerShell and run the following commands. The installer uses WinGet for missing copies of Git for Windows, Python, fzf, mpv, and FFmpeg. If WinGet is unavailable, it can use an existing Scoop installation with the required packages available. If WinGet cannot install FFmpeg, the installer downloads the official essentials build.
 
 ```powershell
 $folder = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ([guid]::NewGuid().ToString('N')))

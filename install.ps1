@@ -64,21 +64,72 @@ function Set-AtomicText([string]$Path, [string]$Text) {
     }
 }
 
-function Install-Dependency([string]$Package) {
-    if ($SkipDependencies) { throw "Missing $Package with -SkipDependencies." }
-    if (Get-Command winget.exe -ErrorAction SilentlyContinue) {
-        & winget.exe install --id $Package --exact --source winget --accept-source-agreements --accept-package-agreements | Out-Host
-    } elseif (Get-Command scoop.cmd -ErrorAction SilentlyContinue) {
-        $names = @{'Git.Git'='git'; 'Python.Python.3.13'='python'; 'junegunn.fzf'='fzf'
-                   'mpv-player.mpv-CI.MSVC'='mpv'; 'Gyan.FFmpeg.Essentials'='ffmpeg'}
-        & scoop.cmd install $names[$Package] | Out-Host
-    } else {
-        throw "Neither WinGet nor Scoop is available for $Package. Enable App Installer and rerun."
-    }
-    if ($LASTEXITCODE -ne 0) { throw "Could not install $Package (exit $LASTEXITCODE)." }
-    # The current shell predates the installer's PATH changes.
+function Update-ProcessPath {
     $env:Path += ';' + [Environment]::GetEnvironmentVariable('Path','Machine') +
                  ';' + [Environment]::GetEnvironmentVariable('Path','User')
+}
+
+function Install-ScoopPackage([string]$Package) {
+    $names = @{'Git.Git'='git'; 'Python.Python.3.13'='python'; 'junegunn.fzf'='fzf'
+               'mpv-player.mpv-CI.MSVC'='mpv'; 'Gyan.FFmpeg.Essentials'='ffmpeg'}
+    & scoop.cmd install $names[$Package] | Out-Host
+    return ($LASTEXITCODE -eq 0)
+}
+
+function Install-FFmpegFallback {
+    $zipUrl = 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip'
+    $tools = Join-Path $env:LOCALAPPDATA 'Programs\ffmpeg'
+    $work = Join-Path ([IO.Path]::GetTempPath()) ('lobster-ffmpeg-' + [guid]::NewGuid().ToString('N'))
+    $zip = Join-Path $work 'ffmpeg.zip'
+    [void][IO.Directory]::CreateDirectory($work)
+    try {
+        $expected = ((Invoke-WebRequest -Uri "$zipUrl.sha256" -UseBasicParsing).Content).Trim().Split()[0]
+        Invoke-WebRequest -Uri $zipUrl -OutFile $zip -UseBasicParsing
+        $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+        if ($actual -ine $expected) { throw 'The FFmpeg download did not match its published checksum.' }
+        $extract = Join-Path $work 'extract'
+        Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force
+        $binary = Get-ChildItem -LiteralPath $extract -Recurse -Filter 'ffmpeg.exe' |
+            Select-Object -First 1
+        if (!$binary) { throw 'The FFmpeg archive did not contain ffmpeg.exe.' }
+        $root = $binary.Directory.Parent.FullName
+        if (Test-Path -LiteralPath $tools) { Remove-Item -LiteralPath $tools -Recurse -Force }
+        Move-Item -LiteralPath $root -Destination $tools
+        $binDir = Join-Path $tools 'bin'
+        $userPath = [Environment]::GetEnvironmentVariable('Path','User')
+        $entries = @($userPath -split ';' | Where-Object { $_ })
+        if (!($entries | Where-Object { $_.TrimEnd('\') -ieq $binDir })) {
+            [Environment]::SetEnvironmentVariable('Path', (($entries + $binDir) -join ';'), 'User')
+        }
+        $env:Path += ";$binDir"
+    } finally {
+        if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }
+    }
+}
+
+function Install-Dependency([string]$Package) {
+    if ($SkipDependencies) { throw "Missing $Package with -SkipDependencies." }
+    $installed = $false
+    $wingetExit = $null
+    if (Get-Command winget.exe -ErrorAction SilentlyContinue) {
+        & winget.exe install --id $Package --exact --source winget --accept-source-agreements --accept-package-agreements | Out-Host
+        $wingetExit = $LASTEXITCODE
+        $installed = ($wingetExit -eq 0)
+    }
+    if (!$installed -and (Get-Command scoop.cmd -ErrorAction SilentlyContinue)) {
+        $installed = Install-ScoopPackage $Package
+    }
+    if (!$installed -and $Package -eq 'Gyan.FFmpeg.Essentials') {
+        Write-Host 'Could not install FFmpeg with WinGet or Scoop. Downloading the official essentials build.'
+        Install-FFmpegFallback
+        $installed = $true
+    }
+    if (!$installed) {
+        if ($null -ne $wingetExit) { throw "Could not install $Package (exit $wingetExit)." }
+        throw "Neither WinGet nor Scoop is available for $Package. Enable App Installer and rerun."
+    }
+    # The current shell predates the installer's PATH changes.
+    Update-ProcessPath
 }
 
 function Find-Python {
