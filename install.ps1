@@ -76,15 +76,27 @@ function Install-ScoopPackage([string]$Package) {
     return ($LASTEXITCODE -eq 0)
 }
 
+function Get-FFmpegEssentialsUrl {
+    try {
+        $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/GyanD/codexffmpeg/releases/latest' -Headers @{ 'User-Agent' = 'mmm-lobster-installer' }
+        $asset = @($release.assets | Where-Object { $_.name -match '^ffmpeg-.+-essentials_build\.zip$' }) | Select-Object -First 1
+        if ($asset.browser_download_url) { return [string]$asset.browser_download_url }
+    } catch {
+        Write-Verbose $_
+    }
+    return 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip'
+}
+
 function Install-FFmpegFallback {
-    $zipUrl = 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip'
+    $hashUrl = 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256'
     $tools = Join-Path $env:LOCALAPPDATA 'Programs\ffmpeg'
+    $binDir = Join-Path $tools 'bin'
     $work = Join-Path ([IO.Path]::GetTempPath()) ('lobster-ffmpeg-' + [guid]::NewGuid().ToString('N'))
     $zip = Join-Path $work 'ffmpeg.zip'
     [void][IO.Directory]::CreateDirectory($work)
     try {
-        $expected = ((Invoke-WebRequest -Uri "$zipUrl.sha256" -UseBasicParsing).Content).Trim().Split()[0]
-        Invoke-WebRequest -Uri $zipUrl -OutFile $zip -UseBasicParsing
+        $expected = ((Invoke-WebRequest -Uri $hashUrl -UseBasicParsing).Content).Trim().Split()[0]
+        Invoke-WebRequest -Uri (Get-FFmpegEssentialsUrl) -OutFile $zip -UseBasicParsing
         $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
         if ($actual -ine $expected) { throw 'The FFmpeg download did not match its published checksum.' }
         $extract = Join-Path $work 'extract'
@@ -92,10 +104,11 @@ function Install-FFmpegFallback {
         $binary = Get-ChildItem -LiteralPath $extract -Recurse -Filter 'ffmpeg.exe' |
             Select-Object -First 1
         if (!$binary) { throw 'The FFmpeg archive did not contain ffmpeg.exe.' }
-        $root = $binary.Directory.Parent.FullName
-        if (Test-Path -LiteralPath $tools) { Remove-Item -LiteralPath $tools -Recurse -Force }
-        Move-Item -LiteralPath $root -Destination $tools
-        $binDir = Join-Path $tools 'bin'
+        [void][IO.Directory]::CreateDirectory($binDir)
+        Copy-Item -Path (Join-Path $binary.Directory.FullName '*') -Destination $binDir -Force
+        if (!(Test-Path -LiteralPath (Join-Path $binDir 'ffmpeg.exe') -PathType Leaf)) {
+            throw 'The FFmpeg fallback did not install ffmpeg.exe.'
+        }
         $userPath = [Environment]::GetEnvironmentVariable('Path','User')
         $entries = @($userPath -split ';' | Where-Object { $_ })
         if (!($entries | Where-Object { $_.TrimEnd('\') -ieq $binDir })) {
