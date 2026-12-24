@@ -50,7 +50,10 @@ def already_released(date):
 
 def web_url(value):
     if isinstance(value, str) and not re.search(r"[\x00-\x20\x7f]", value):
-        parts = urlsplit(value)
+        try:
+            parts = urlsplit(value)
+        except ValueError:
+            return ""
         if parts.scheme in ("http", "https") and parts.hostname:
             return value
     return ""
@@ -384,19 +387,19 @@ def miruro_episodes(media, cache):
         formatted.append((numeric(key), key, label))
     formatted.sort(key=lambda entry: entry[0])
 
-    def build_map(limit):
+    def build_map(limit, fallback=0):
         if formatted:
             if limit and len(formatted) > limit:
                 filtered = [entry for entry in formatted if entry[0] <= limit]
                 if filtered:
                     return {key: label for _, key, label in filtered}
             return {key: label for _, key, label in formatted}
-        total = limit or int(numeric(media_info.get("episodes"))) or 1
+        total = limit or fallback or int(numeric(media_info.get("episodes"))) or 1
         return {str(i): f"Episode {i}" for i in range(1, total + 1)}
 
     tracks = {}
     if has_sub:
-        tracks["sub"] = build_map(0)
+        tracks["sub"] = build_map(0, sub_count)
     if has_dub:
         tracks["dub"] = build_map(dub_count)
     return tracks
@@ -470,7 +473,7 @@ def archive_result(media, kind, episode, quality, cache):
             continue
         if kind == "tv" and not single_episode:
             stem = Path(info.get("original") or info["name"]).stem
-            if not Path(name).stem.startswith(stem):
+            if not re.match(re.escape(stem) + r"(?:$|[._ -])", Path(name).stem, re.I):
                 continue
         # Archive sometimes has no language tag. Expose unlabelled tracks in the JSON.
         match = re.search(r"[._-]([a-z]{2,3})(?:\.asr)?\.(?:vtt|srt)$", name, re.I)
@@ -751,11 +754,16 @@ def add_subtitles(result, media, kind, season, episode):
     # Subtitle outages should not interrupt playback. Prefer captions from the
     # same provider, then keep the first matching release for each extra language.
     try:
-        alternatives = json.loads(fetch(url, ("--max-time", "5"))).get("subtitles", [])
+        payload = json.loads(fetch(url, ("--max-time", "5")))
+        if not isinstance(payload, dict) or not isinstance(payload.get("subtitles"), list):
+            return
+        alternatives = payload["subtitles"]
     except (ValueError, OSError):
         return
     existing = {t["label"].casefold() for t in result["tracks"]}
     for sub in alternatives:
+        if not isinstance(sub, dict) or not isinstance(sub.get("lang"), str):
+            continue
         code = clean(sub.get("lang")).lower()
         label = LANGUAGES.get(code, code)
         link = web_url(sub.get("url"))
@@ -796,6 +804,10 @@ def main(args):
         media, kind, season, episode, quality, provider, native_only, no_subs = args
         if quality and not quality.isdecimal():
             raise ValueError("Quality must be a height in pixels (for example 720)")
+        compatible = {"archive": ("ia-",), "cineruv": ("tt",), "vidsrc": ("tt",),
+                      "anime": ("mr-",), "miruro": ("mr-",), "auto": ("tt", "ia-", "mr-")}
+        if not media.startswith(compatible.get(provider, ())):
+            raise ValueError(f"Selection is incompatible with provider {provider}")
         if media.startswith("ia-"):
             result = archive_result(media, kind, episode, quality, cache)
         elif media.startswith("mr-"):

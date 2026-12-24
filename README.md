@@ -6,12 +6,15 @@ Search for a movie, TV show, or anime from your terminal, choose a result, and p
 
 ### Windows
 
-Open PowerShell and run the following commands. The installer uses WinGet for missing copies of Git for Windows, Python, fzf, mpv, and FFmpeg.
+Open PowerShell and run the following commands. The installer uses WinGet for missing copies of Git for Windows, Python, fzf, mpv, and FFmpeg. If WinGet is unavailable, it can use an existing Scoop installation with the required packages available. If WinGet cannot install FFmpeg, the installer downloads the official essentials build.
 
 ```powershell
-$installer = Join-Path $env:TEMP 'install-lobster.ps1'
+$folder = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ([guid]::NewGuid().ToString('N')))
+$installer = Join-Path $folder.FullName 'install-lobster.ps1'
 Invoke-WebRequest 'https://raw.githubusercontent.com/saifandhappy/lobster/main/install.ps1' -OutFile $installer -UseBasicParsing -ErrorAction Stop
 powershell -NoProfile -ExecutionPolicy Bypass -File $installer
+Remove-Item -LiteralPath $installer
+Remove-Item -LiteralPath $folder.FullName
 ```
 
 Open a new terminal and run `lobster`. For a local checkout, run `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1` from its root. Use `-InstallDir` for a custom install location, `-NoPath` to manage PATH yourself, or `-SkipDependencies` if you manage playback tools yourself.
@@ -19,18 +22,39 @@ Open a new terminal and run `lobster`. For a local checkout, run `powershell -No
 ### macOS and Linux
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/saifandhappy/lobster/main/install.sh -o install.sh && sh install.sh
+(
+  set -e
+  work=$(mktemp -d)
+  trap 'rm -f "$work/install.sh"; rmdir "$work"' EXIT
+  url=https://raw.githubusercontent.com/saifandhappy/lobster/main/install.sh
+  if command -v curl >/dev/null; then
+    curl -qfsSL "$url" -o "$work/install.sh"
+  else
+    wget -O "$work/install.sh" "$url"
+  fi
+  sh "$work/install.sh" --add-path
+)
 ```
 
-From a local checkout, run `sh install.sh`. The installer uses Homebrew on macOS and apt, dnf, pacman, zypper, or apk on Linux to install missing tools. With another package manager, install Python 3.8+, curl, fzf, mpv, and FFmpeg yourself, plus GNU sed on macOS, and run `sh install.sh --skip-deps`.
+Open a new terminal after setup. The `--add-path` option appends one labeled PATH line to a regular Bash, Zsh or sh startup file when needed. Omit it to manage PATH yourself. Uninstall leaves this shared PATH entry in place.
 
-The default command is `~/.local/bin/lobster`. If your shell cannot find it, add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile. Set `LOBSTER_PREFIX` to an absolute path before installation to choose another prefix.
+From a local checkout, run `sh install.sh --add-path`. The installer uses an existing Homebrew installation on macOS and apt, dnf, pacman, zypper, or apk on Linux to install missing tools. With another package manager, install Python 3.8+, curl, fzf, mpv, and FFmpeg yourself, and run `sh install.sh --skip-deps`.
+
+Only legacy providers require GNU sed on macOS. The standalone download needs curl or wget for its first step. The default command is `~/.local/bin/lobster`. If your shell cannot find it, add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile. Set `LOBSTER_PREFIX` to an absolute path before installation to choose another prefix.
 
 ## Update and uninstall
 
 Run `lobster-update` or `lobster --update` to update. Run `lobster-uninstall` to uninstall. These commands work on Windows, macOS, and Linux.
 
 Windows also installs `update.ps1` next to `uninstall.ps1`. If you chose a custom directory, run the scripts from that location. The repository includes standalone `update.ps1`, `uninstall.ps1`, `update.sh`, and `uninstall.sh` entry points. Updates fetch this fork's `main` branch. Uninstall preserves settings, history, downloads, and shared dependencies. If you previously installed an upstream Lobster package, use your original package manager to remove it if it still takes precedence on PATH.
+
+### Upgrades and recovery
+
+If an old installer points at the former GitHub account or reports a 404, run the current installer once using the same prefix or Windows install directory. It recognizes the old 5.0 ownership marker and preserves settings and history. Use the same dependency option as before.
+
+Updates validate the staged scripts and run a version check before activation. To restore the previous application payload, run `lobster-update --rollback` on Unix or `lobster-update -Rollback` on Windows. Both keep the current installer and launcher so future updates continue to work. You can also use `lobster --update --rollback`.
+
+Downloaded updates check each runtime file against `release.sha256`. To pin an update, set `LOBSTER_MANIFEST_SHA256` to a trusted, independently obtained lowercase SHA-256 digest of that manifest. An unpinned manifest detects mismatched downloads but still trusts GitHub and the branch. The initial installer itself must come from a trusted source. Local checkout installations use the supplied files directly.
 
 ## Watch or download
 
@@ -88,6 +112,10 @@ anime_mode=sub
 With history enabled, quitting mpv partway through a video saves your place. Reaching the end or passing 90% completes a film or advances a series. Lobster reads existing tab-separated history under `~/.local/share/lobster/lobster_history.txt`, or the corresponding `XDG_DATA_HOME`. Use `lobster --continue` to pick up where you left off.
 
 For entries saved by older versions, the default catalog asks you to choose the matching title and episode on the new source. Playback starts at the saved time, and the next history update records the new source.
+
+## Development
+
+After editing runtime files, regenerate checksums with `python3 scripts/manifest.py`. Run `python3 -m unittest discover -s tests` and `sh tests/unix-lifecycle.sh`. With mpv and FFmpeg on PATH, `python3 tests/cli-playback.py` uses a generated clip and a local HTTP server. On Windows, run `.\tests\windows-lifecycle.ps1`. Use `-CheckDefaultInstall` only on a disposable Windows machine, since it exercises dependency installation and user PATH changes.
 
 ## Project
 
