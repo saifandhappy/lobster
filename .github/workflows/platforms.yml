@@ -16,6 +16,9 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    # macOS hosted runners are sometimes not provisioned and the job is cancelled
+    # after waiting in the queue; keep that from failing the whole run.
+    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     env:
       HOMEBREW_NO_AUTO_UPDATE: '1'
       HOMEBREW_NO_INSTALL_CLEANUP: '1'
