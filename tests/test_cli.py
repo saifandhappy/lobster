@@ -14,17 +14,24 @@ class InstalledCLI(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
-        self.root = root = Path(scratch.name)
+        self.root = root = Path(scratch.name).resolve() if os.name == "nt" else Path(scratch.name)
         prefix = root / "install prefix"
         self.log = root / "trace"
         self.hist = root / "data/lobster/lobster_history.txt"
         self.hist.parent.mkdir(parents=True)
         self.config = root / "config/lobster/lobster_config.sh"
         self.config.parent.mkdir(parents=True)
-        self.env = dict(os.environ, HOME=root.as_posix(), XDG_DATA_HOME=(root / "data").as_posix(),
-                        XDG_CONFIG_HOME=(root / "config").as_posix(), TRACE=self.log.as_posix(),
-                        FIXTURES=root.as_posix(), REAL_PYTHON=Path(sys.executable).as_posix(),
-                        LOBSTER_PREFIX=str(prefix), SHELL="/bin/sh")
+        env = dict(os.environ, HOME=root.as_posix(), XDG_DATA_HOME=(root / "data").as_posix(),
+                   XDG_CONFIG_HOME=(root / "config").as_posix(), TRACE=self.log.as_posix(),
+                   FIXTURES=root.as_posix(), REAL_PYTHON=Path(sys.executable).as_posix(),
+                   LOBSTER_PREFIX=str(prefix), SHELL="/bin/sh")
+        if os.name == "nt":
+            for name in ("TMPDIR", "TEMP", "TMP"):
+                env[name] = root.as_posix()
+            # Git Bash converts POSIX paths for native programs unless disabled.
+            env.pop("MSYS_NO_PATHCONV", None)
+            env.pop("MSYS2_ARG_CONV_EXCL", None)
+        self.env = env
         if os.name == "nt":
             self.install = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
                             "-File", str(REPO / "install.ps1"), "-InstallDir", str(prefix),

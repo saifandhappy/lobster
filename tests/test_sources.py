@@ -48,6 +48,48 @@ class SourcesTest(unittest.TestCase):
             self.assertEqual(fetch.call_args.args[0], root + "720.m3u8")
             self.assertEqual(probe.call_args.args[0], root + "clip.ts")
 
+    def test_clean_web_url_and_header_options_reject_unsafe_values(self):
+        self.assertEqual(src.clean("  A &amp;  B\n C "), "A & B C")
+        self.assertEqual(src.clean(None), "")
+        self.assertEqual(src.web_url("https://example.org/path?x=1"), "https://example.org/path?x=1")
+        for value in ("javascript:alert(1)", "https://example.org/a b", "https://example.org/\n", "http://[::1", None):
+            self.assertEqual(src.web_url(value), "")
+        self.assertEqual(src.header_options({"Referer": "https://ref.example/", "Origin": "https://ref.example"}),
+                         ("-H", "Referer: https://ref.example/", "-H", "Origin: https://ref.example"))
+        self.assertEqual(src.header_options({"X-Bad": "a\r\nb", "X-Num": 5, 3: "x", "X-Ok": "yes"}),
+                         ("-H", "X-Ok: yes"))
+        self.assertEqual(src.header_options(None), ())
+
+    def test_playlist_variants_and_audio_rendition_selection(self):
+        master = [
+            "#EXTM3U",
+            "#EXT-X-STREAM-INF:BANDWIDTH=10,RESOLUTION=1920x1080",
+            "1080.m3u8",
+            "#EXT-X-STREAM-INF:BANDWIDTH=5,RESOLUTION=1280x720",
+            "https://other.example/720.m3u8",
+            "#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=640x360",
+            "# comment",
+            "#EXT-X-STREAM-INF:BANDWIDTH=1",
+            "480.m3u8",
+            "#EXT-X-STREAM-INF:RESOLUTION=640x360",
+            "javascript:alert(1)",
+        ]
+        self.assertEqual(src.playlist_variants("https://cdn.example/video/master.m3u8", master), [
+            (1080, "https://cdn.example/video/1080.m3u8"),
+            (720, "https://other.example/720.m3u8"),
+        ])
+        audio = [
+            "#EXTM3U",
+            '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",NAME="Japanese",LANGUAGE="ja",DEFAULT=YES,URI="audio/ja.m3u8"',
+            '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",NAME="English",LANGUAGE="en",DEFAULT=NO,URI="audio/en.m3u8"',
+        ]
+        url = "https://cdn.example/video/master.m3u8"
+        self.assertEqual(src.audio_rendition(url, audio, "en"), ("https://cdn.example/video/audio/en.m3u8", True, True))
+        self.assertEqual(src.audio_rendition(url, audio, "ja"), ("https://cdn.example/video/audio/ja.m3u8", True, True))
+        self.assertEqual(src.audio_rendition(url, audio, "fr"), ("https://cdn.example/video/audio/ja.m3u8", True, True))
+        self.assertEqual(src.audio_rendition(url, audio[:2], "en"), ("", True, False))
+        self.assertEqual(src.audio_rendition(url, ["#EXTM3U"], "en"), ("", False, True))
+
     def test_bad_cdn_is_skipped_and_wrong_episodes_are_rejected(self):
         meta = {"meta": {"moviedb_id": 123, "name": "Test"}}
         data = {"title": "Test", "success": True, "season": 1, "episode": 2,

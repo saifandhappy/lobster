@@ -1,7 +1,7 @@
 name: Platform tests
 on:
   push:
-    branches: [main, fix/install-and-playback-reliability]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -15,14 +15,18 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 15
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
+      HOMEBREW_NO_ANALYTICS: '1'
     steps:
       - uses: actions/checkout@v7
       - name: Exercise install, update, and uninstall
         run: sh tests/unix-lifecycle.sh
       - name: Install the application and playback dependencies
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: '1'
+        timeout-minutes: 8
         run: |
           export LOBSTER_PREFIX="$RUNNER_TEMP/lobster"
           sh install.sh

@@ -120,3 +120,7 @@ After editing runtime files, regenerate checksums with `python3 scripts/manifest
 ## Project
 
 Lobster is a fork of [justchokingaround/lobster](https://github.com/justchokingaround/lobster). The original [terminal showcase](https://github.com/justchokingaround/lobster/assets/44473782/d597335c-42a9-4e45-8948-122744aa5ca9) demonstrates the title picker. See [LICENSE](LICENSE) for license terms.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, tests, CI checks, and pull request conventions. Report security issues privately as described in [SECURITY.md](SECURITY.md).
