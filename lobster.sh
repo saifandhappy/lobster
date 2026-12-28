@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
 
-LOBSTER_VERSION="5.1.1"
+LOBSTER_VERSION="5.1.2"
 
 ### Help Function ###
 usage() {
@@ -904,7 +904,15 @@ EOF
                         flag=--mpv-
                         ;;
                     *)
-                        set -- "$player"
+                        # Reconnect when a host goes silent, and refill the buffer
+                        # properly instead of stuttering on a slow one.
+                        set -- "$player" --network-timeout=10 --cache-pause-initial=yes --cache-pause-wait=4 \
+                            --stream-lavf-o-append=reconnect_on_network_error=1
+                        # The libcurl backend added in mpv 0.42 ignores network-timeout,
+                        # so one dead connection freezes playback. Older builds lack the option.
+                        if "$player" --no-config --curl-enabled=no --version >/dev/null 2>&1; then
+                            set -- "$@" --curl-enabled=no
+                        fi
                         flag=--
                         ;;
                 esac

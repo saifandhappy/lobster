@@ -8,6 +8,14 @@ This repository is a fork of [justchokingaround/lobster](https://github.com/just
 History before December 2026 belongs to the upstream project. The fork's changes since diverging
 (versions 5.0.0 through 5.1.1, December 2026) are summarized under the current release below.
 
+## [5.1.2] - 2026-12-27
+
+### Fixed
+
+- Playback no longer freezes when a host stops responding. mpv 0.42 reads streams through a new libcurl backend that ignores `--network-timeout`, so Lobster turns that backend off where it exists and reconnects after 10 seconds of silence.
+- mpv buffers 4 seconds before starting and after running dry, which replaces frequent short stalls on slow hosts with fewer interruptions.
+- `lobster` starts about 3 seconds faster on Windows. The launcher runs Git Bash directly instead of starting Windows PowerShell first.
+
 ## [5.1.1] - 2026-12-24
 
 ### Added

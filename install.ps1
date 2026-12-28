@@ -323,6 +323,21 @@ try {
         }
         foreach ($cmd in $commands.Keys) {
             $call = """%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"" -NoLogo -NoProfile -ExecutionPolicy Bypass -File ""%~dp0$($commands[$cmd])"" %*"
+            if ($cmd -eq 'lobster.cmd' -and "$bash$python" -cmatch '^[ -$&-~]+$') {
+                # Starting Windows PowerShell can take seconds, so run Bash directly. Batch files are
+                # read in the OEM code page, so other paths still go through windows-run.ps1.
+                # cmd.exe resumes a batch file by byte offset, and "lobster --update" replaces this one
+                # while it runs. Keep an exit line at byte 183, where the 5.1.1 launcher had it.
+                $jump = "goto run`r`n" + 'rem '.PadRight(126, '-') + "`r`nexit /b %errorlevel%`r`n:run`r`n"
+                $call = $jump + (@(
+                    "set ""LOBSTER_PYTHON=$($python.Replace('\','/'))"""
+                    'set "LOBSTER_WINDOWS_UPDATE=%~dp0update.ps1"'
+                    'set "PYTHONDONTWRITEBYTECODE=1"'
+                    'set "PYTHONUTF8=1"'
+                    "set ""LOBSTER_APP=%~dp0$release/lobster.sh"""
+                    """$bash"" --noprofile --norc ""%LOBSTER_APP:\=/%"" %* & call exit /b %%errorlevel%%"
+                ) -join "`r`n")
+            }
             if ($cmd -eq 'lobster-uninstall.cmd') {
                 # Leave this batch context before the uninstaller deletes its wrapper.
                 $call = "(goto) 2>nul & $call"

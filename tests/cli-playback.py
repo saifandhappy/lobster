@@ -21,13 +21,21 @@ class Archive(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def stall_once(self, body):
+        # Send half the video, then hold the connection open without closing it.
+        self.server.stalled = True
+        self.wfile.write(body[:len(body) // 2])
+        self.wfile.flush()
+        self.server.finished.wait(60)
+        self.close_connection = True
+
     def do_GET(self):
         url = urlsplit(self.path)
         path = unquote(url.path)
         mime = "application/json"
         if path == "/advancedsearch.php":
             query = parse_qs(url.query)["q"][0]
-            key = next((k for k in ("series", "broken", "missing") if f'"{k}"' in query), "movie")
+            key = next((k for k in ("series", "broken", "missing", "stalled") if f'"{k}"' in query), "movie")
             docs = [] if key == "missing" else [{
                 "title": "Test " + key, "identifier": key,
                 "collection": ["classic_tv" if key == "series" else "feature_films"], "year": "1960",
@@ -64,6 +72,9 @@ class Archive(BaseHTTPRequestHandler):
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
+        if "/stalled/" in path and len(body) > size // 2 and not self.server.stalled:
+            self.stall_once(body)
+            return
         self.wfile.write(body)
 
 
@@ -162,6 +173,10 @@ end
     # Finishing a series episode should populate the next episode in history.
     lobster("series", TEST_SPEED="4")
     assert "s1e2" in histfile.read_text().split("\t")
+    # A silent connection must not freeze playback. The run has a 40 second limit.
+    lobster("stalled")
+    assert server.stalled and not histfile.read_text().count("ia-stalled")
+    assert "--network-timeout=10" in (tmp / "mpv-args").read_text().splitlines()
     lobster("--clear-history")
     assert not histfile.exists()
     subprocess.run([uninstall], env=env, check=True, timeout=10)
@@ -176,11 +191,13 @@ def main():
                         "-movflags", "+faststart", str(clip)], check=True, timeout=15)
         handler = functools.partial(Archive, clip=clip.read_bytes())
         with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+            server.stalled, server.finished = False, threading.Event()
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
                 exercise(tmp, server)
             finally:
+                server.finished.set()
                 server.shutdown()
                 thread.join()
     print("Playback, downloads, subtitles and resume passed")
